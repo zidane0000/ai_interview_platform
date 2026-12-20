@@ -70,6 +70,19 @@ func TestOpenAIProvider_SetAuth(t *testing.T) {
 	}
 }
 
+// TestOpenAIProvider_SetAuth_NoKey verifies keyless servers (e.g. Ollama) get no Authorization header
+func TestOpenAIProvider_SetAuth_NoKey(t *testing.T) {
+	config := &AIConfig{RequestTimeout: 30 * time.Second, OpenAIBaseURL: "http://localhost:11434/v1"}
+	provider := NewOpenAIProvider("", config)
+
+	req, _ := http.NewRequest("POST", "http://localhost:11434/v1/chat/completions", nil)
+	provider.SetAuth(req)
+
+	if authHeader := req.Header.Get("Authorization"); authHeader != "" {
+		t.Errorf("Expected no Authorization header without a key, got '%s'", authHeader)
+	}
+}
+
 // TestOpenAIProvider_GetEndpointURL verifies URL construction
 func TestOpenAIProvider_GetEndpointURL(t *testing.T) {
 	testCases := []struct {

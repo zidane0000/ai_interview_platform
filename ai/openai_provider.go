@@ -77,6 +77,10 @@ func NewOpenAIProvider(apiKey string, config *AIConfig) *OpenAIProvider {
 
 // SetAuth sets OpenAI authentication header
 func (p *OpenAIProvider) SetAuth(req *http.Request) {
+	// Keyless OpenAI-compatible servers (e.g. local Ollama) need no Authorization header
+	if p.apiKey == "" {
+		return
+	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 }
 

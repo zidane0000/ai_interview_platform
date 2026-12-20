@@ -14,6 +14,7 @@ import I18nTestPage from './components/I18nTestPage';
 import LanguageSwitcher from './components/LanguageSwitcher';
 import ModeIndicator from './components/ModeIndicator';
 import ApiKeyPrompt from './components/ApiKeyPrompt';
+import BaseURLWarning from './components/BaseURLWarning';
 import { theme } from './theme';
 
 function App() {
@@ -99,6 +100,7 @@ function App() {
           
           <ModeIndicator />
           <ApiKeyPrompt />
+          <BaseURLWarning />
 
           <Routes>
             <Route path="/" element={<Home />} />

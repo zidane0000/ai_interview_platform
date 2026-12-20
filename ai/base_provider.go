@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -19,6 +21,16 @@ type ProviderAdapter interface {
 
 	// GetEndpointURL returns the full URL for the given endpoint
 	GetEndpointURL(endpoint string) string
+}
+
+// maxErrorBodyLen caps how much of an upstream error body goes into error messages and logs
+const maxErrorBodyLen = 500
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "...(truncated)"
 }
 
 // BaseProvider contains shared logic and configuration for all AI providers
@@ -46,8 +58,8 @@ func (b *BaseProvider) MakeRequest(ctx context.Context, adapter ProviderAdapter,
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	url := adapter.GetEndpointURL(endpoint)
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
+	endpointURL := adapter.GetEndpointURL(endpoint)
+	req, err := http.NewRequestWithContext(ctx, "POST", endpointURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -57,6 +69,12 @@ func (b *BaseProvider) MakeRequest(ctx context.Context, adapter ProviderAdapter,
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
+		// *url.Error embeds the full request URL, which can hold a private host
+		// (self-hosted base URL) or credentials. Keep only the operation and cause.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, fmt.Errorf("HTTP request failed: %s: %w", urlErr.Op, urlErr.Err)
+		}
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -67,7 +85,7 @@ func (b *BaseProvider) MakeRequest(ctx context.Context, adapter ProviderAdapter,
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, truncate(string(body), maxErrorBodyLen))
 	}
 
 	return body, nil

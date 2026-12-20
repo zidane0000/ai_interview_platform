@@ -2,27 +2,34 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/zidane0000/ai-interview-platform/ai"
+	"github.com/zidane0000/ai-interview-platform/config"
 	"github.com/zidane0000/ai-interview-platform/data"
 	"github.com/zidane0000/ai-interview-platform/utils"
 )
 
 // HandlerDependencies contains all dependencies needed by handlers
-// Currently empty - AI clients are created per-request from user-provided keys (BYOK)
 type HandlerDependencies struct {
-	// Future: Add shared dependencies here (e.g., cache, metrics, etc.)
+	// cfg holds the server-side AI settings (self-host mode) and BYOK policy
+	cfg *config.Config
 }
 
 // NewHandlerDependencies creates a new handler dependencies container
-func NewHandlerDependencies() *HandlerDependencies {
-	return &HandlerDependencies{}
+func NewHandlerDependencies(cfg *config.Config) *HandlerDependencies {
+	if cfg == nil {
+		cfg = config.Defaults()
+	}
+	return &HandlerDependencies{cfg: cfg}
 }
 
 // Helper: parse integer query parameter with default value
@@ -58,56 +65,137 @@ func writeJSONError(w http.ResponseWriter, status int, msg string, details ...st
 	}
 }
 
-// createClientFromRequest creates an AI client from request headers (BYOK pattern)
-// Reads X-OpenAI-Key, X-Gemini-Key, and X-OpenAI-Base-URL headers from frontend
-// Supports custom OpenAI-compatible endpoints (Together.ai, Groq, etc.)
-// Falls back to mock provider if no keys provided (free demo mode)
-func createClientFromRequest(r *http.Request) *ai.AIClient {
-	openaiKey := r.Header.Get("X-OpenAI-Key")
-	geminiKey := r.Header.Get("X-Gemini-Key")
-	openaiBaseURL := r.Header.Get("X-OpenAI-Base-URL") // Custom endpoint support
+// BYOK defaults: the browser sends only a key, not a model name
+const (
+	byokOpenAIModel = "gpt-4"
+	byokGeminiModel = "" // empty: Gemini provider uses its built-in default
+)
 
-	// Determine provider based on which key is provided
-	var provider string
-	var model string
-
-	if openaiKey != "" {
-		provider = ai.ProviderOpenAI
-		model = "gpt-4"
-	} else if geminiKey != "" {
-		provider = ai.ProviderGemini
-		model = "gemini-pro"
-	} else {
-		// No user keys - use mock provider (free demo mode)
-		provider = ai.ProviderMock
-		model = "mock-model"
+// newAIConfig builds the per-request AI config shared by all modes
+func (deps *HandlerDependencies) newAIConfig(provider, model string) *ai.AIConfig {
+	timeout := deps.cfg.AIRequestTimeout
+	if timeout <= 0 {
+		timeout = config.DefaultAIRequestTimeout
 	}
-
-	// Create ephemeral AI client for this request only
-	cfg := &ai.AIConfig{
-		OpenAIAPIKey:     openaiKey,
-		GeminiAPIKey:     geminiKey,
-		OpenAIBaseURL:    openaiBaseURL, // Custom endpoint (e.g., Together.ai, Groq)
+	return &ai.AIConfig{
 		DefaultProvider:  provider,
 		DefaultModel:     model,
 		MaxRetries:       2,
-		RequestTimeout:   60 * time.Second,
+		RequestTimeout:   timeout,
 		DefaultMaxTokens: 1000,
 		DefaultTemp:      0.7,
 	}
+}
 
-	client, err := ai.NewAIClient(cfg)
-	if err != nil {
-		// Fall back to mock on error
-		utils.Warningf("Failed to create AI client with user keys, falling back to mock: %v", err)
-		mockCfg := &ai.AIConfig{
-			DefaultProvider: ai.ProviderMock,
-			DefaultModel:    "mock-model",
+// createClientFromRequest picks the AI client for this request. Order:
+//  1. User keys from X-OpenAI-Key / X-Gemini-Key headers (BYOK), if AI_ALLOW_CLIENT_KEYS is on
+//  2. The server-side model from AI_PROVIDER / AI_MODEL (self-host mode)
+//  3. The mock provider (free demo mode)
+func (deps *HandlerDependencies) createClientFromRequest(r *http.Request) (*ai.AIClient, error) {
+	if deps.cfg.AllowClientKeys {
+		client, err := deps.clientFromHeaders(r)
+		if err != nil || client != nil {
+			return client, err
 		}
-		client, _ = ai.NewAIClient(mockCfg)
 	}
 
+	if deps.cfg.ServerAIEnabled() {
+		aiCfg := deps.newAIConfig(deps.cfg.AIProvider, deps.cfg.AIModel)
+		aiCfg.OpenAIAPIKey = deps.cfg.OpenAIAPIKey
+		aiCfg.OpenAIBaseURL = deps.cfg.OpenAIBaseURL
+		aiCfg.GeminiAPIKey = deps.cfg.GeminiAPIKey
+		client, err := ai.NewAIClient(aiCfg)
+		if err == nil {
+			return client, nil
+		}
+		// Config is validated at startup, so this should not happen
+		utils.Errorf("Failed to create server-side AI client, falling back to mock: %v", err)
+	}
+
+	return newMockClient(), nil
+}
+
+// errClientBaseURLDisabled is returned when a client sends X-OpenAI-Base-URL but the server does not allow it.
+// The request is rejected instead of ignoring the header: otherwise a key meant for another
+// provider (e.g. Groq) would be sent to api.openai.com.
+var errClientBaseURLDisabled = errors.New("custom OpenAI base URL is disabled on this server (AI_ALLOW_CLIENT_BASE_URL=false); remove it in Settings")
+
+// clientFromHeaders builds a client from user-provided keys, or returns nil if none were sent
+func (deps *HandlerDependencies) clientFromHeaders(r *http.Request) (*ai.AIClient, error) {
+	openaiKey := r.Header.Get("X-OpenAI-Key")
+	geminiKey := r.Header.Get("X-Gemini-Key")
+	if openaiKey == "" && geminiKey == "" {
+		return nil, nil
+	}
+
+	var aiCfg *ai.AIConfig
+	if openaiKey != "" {
+		aiCfg = deps.newAIConfig(ai.ProviderOpenAI, byokOpenAIModel)
+		aiCfg.OpenAIAPIKey = openaiKey
+		if baseURL := r.Header.Get("X-OpenAI-Base-URL"); baseURL != "" {
+			// A client-chosen URL lets anyone make this server call arbitrary hosts (SSRF),
+			// so it is opt-in for the deployer
+			if !deps.cfg.AllowClientBaseURL {
+				return nil, errClientBaseURLDisabled
+			}
+			aiCfg.OpenAIBaseURL = baseURL
+		}
+	} else {
+		aiCfg = deps.newAIConfig(ai.ProviderGemini, byokGeminiModel)
+		aiCfg.GeminiAPIKey = geminiKey
+	}
+
+	client, err := ai.NewAIClient(aiCfg)
+	if err != nil {
+		utils.Warningf("Failed to create AI client with user keys, falling back to mock: %v", err)
+		return newMockClient(), nil
+	}
+	return client, nil
+}
+
+// newMockClient returns the mock AI client used for demo mode
+func newMockClient() *ai.AIClient {
+	client, _ := ai.NewAIClient(&ai.AIConfig{
+		DefaultProvider:  ai.ProviderMock,
+		DefaultModel:     "mock-model",
+		RequestTimeout:   60 * time.Second,
+		DefaultMaxTokens: 1000,
+		DefaultTemp:      0.7,
+	})
 	return client
+}
+
+// writeAIError reports an AI provider failure without its details.
+// Upstream errors can name the server-side base URL or echo upstream bodies,
+// so details stay in the server log only.
+func writeAIError(w http.ResponseWriter, err error) {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		writeJSONError(w, http.StatusGatewayTimeout, "AI model timed out", "Try again, or raise AI_REQUEST_TIMEOUT for slow models")
+		return
+	}
+	writeJSONError(w, http.StatusBadGateway, "Failed to generate AI response", "The AI provider returned an error. Check the API key and model, then try again")
+}
+
+// AIConfigHandler handles GET /api/ai/config
+// Tells the frontend whether the server has its own model, so it can skip the API key prompt.
+// Never returns keys or the base URL.
+func (deps *HandlerDependencies) AIConfigHandler(w http.ResponseWriter, r *http.Request) {
+	timeout := deps.cfg.AIRequestTimeout
+	if timeout <= 0 {
+		timeout = config.DefaultAIRequestTimeout
+	}
+	resp := AIConfigResponseDTO{
+		RequestTimeoutSeconds: int(timeout.Seconds()),
+		ServerConfigured:      deps.cfg.ServerAIEnabled(),
+		AllowClientKeys:       deps.cfg.AllowClientKeys,
+		AllowClientBaseURL:    deps.cfg.AllowClientKeys && deps.cfg.AllowClientBaseURL,
+	}
+	if resp.ServerConfigured {
+		resp.Provider = deps.cfg.AIProvider
+		resp.Model = deps.cfg.AIModel
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // CreateInterviewHandler handles POST /interviews
@@ -261,6 +349,13 @@ func GetInterviewHandler(w http.ResponseWriter, r *http.Request) {
 
 // SubmitEvaluationHandler handles POST /evaluation
 func (deps *HandlerDependencies) SubmitEvaluationHandler(w http.ResponseWriter, r *http.Request) {
+	// Pick the AI client first, so a rejected request changes no stored state
+	aiClient, clientErr := deps.createClientFromRequest(r)
+	if clientErr != nil {
+		writeJSONError(w, http.StatusBadRequest, clientErr.Error())
+		return
+	}
+
 	var req SubmitEvaluationRequestDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid JSON", err.Error())
@@ -296,9 +391,6 @@ func (deps *HandlerDependencies) SubmitEvaluationHandler(w http.ResponseWriter, 
 		jobDesc = fmt.Sprintf("General %s interview", interview.InterviewType)
 	}
 	interviewLanguage := interview.InterviewLanguage // Use interview language for evaluation
-
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
 
 	score, feedback, err := aiClient.EvaluateAnswersWithContext(questions, answers, jobDesc, interviewLanguage)
 	if err != nil {
@@ -362,6 +454,13 @@ func GetEvaluationHandler(w http.ResponseWriter, r *http.Request) {
 
 // StartChatSessionHandler handles POST /interviews/{id}/chat/start
 func (deps *HandlerDependencies) StartChatSessionHandler(w http.ResponseWriter, r *http.Request) {
+	// Pick the AI client first, so a rejected request changes no stored state
+	aiClient, clientErr := deps.createClientFromRequest(r)
+	if clientErr != nil {
+		writeJSONError(w, http.StatusBadRequest, clientErr.Error())
+		return
+	}
+
 	interviewID := chi.URLParam(r, "id")
 	if interviewID == "" {
 		writeJSONError(w, http.StatusBadRequest, "Missing interview ID")
@@ -404,14 +503,11 @@ func (deps *HandlerDependencies) StartChatSessionHandler(w http.ResponseWriter, 
 		return
 	}
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
 	// Generate initial AI greeting message
 	aiResponse, err := aiClient.GenerateChatResponseWithLanguage(sessionID, []map[string]string{}, "", sessionLanguage)
 	if err != nil {
 		utils.Errorf("Failed to generate AI greeting: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate AI response", err.Error())
+		writeAIError(w, err)
 		return
 	}
 
@@ -457,6 +553,13 @@ func (deps *HandlerDependencies) StartChatSessionHandler(w http.ResponseWriter, 
 
 // SendMessageHandler handles POST /chat/{sessionId}/message
 func (deps *HandlerDependencies) SendMessageHandler(w http.ResponseWriter, r *http.Request) {
+	// Pick the AI client first, so a rejected request changes no stored state
+	aiClient, clientErr := deps.createClientFromRequest(r)
+	if clientErr != nil {
+		writeJSONError(w, http.StatusBadRequest, clientErr.Error())
+		return
+	}
+
 	sessionID := chi.URLParam(r, "sessionId")
 	if sessionID == "" {
 		writeJSONError(w, http.StatusBadRequest, "Missing session ID")
@@ -515,9 +618,6 @@ func (deps *HandlerDependencies) SendMessageHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
 	// Check if interview should end BEFORE generating AI response
 	userMessageCount := 0
 	for _, msg := range messages {
@@ -549,7 +649,7 @@ func (deps *HandlerDependencies) SendMessageHandler(w http.ResponseWriter, r *ht
 	}
 	if err != nil {
 		utils.Errorf("Failed to generate AI chat response: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate AI response", err.Error())
+		writeAIError(w, err)
 		return
 	}
 
@@ -648,6 +748,13 @@ func GetChatSessionHandler(w http.ResponseWriter, r *http.Request) {
 
 // EndChatSessionHandler handles POST /chat/{sessionId}/end
 func (deps *HandlerDependencies) EndChatSessionHandler(w http.ResponseWriter, r *http.Request) {
+	// Pick the AI client first, so a rejected request changes no stored state
+	aiClient, clientErr := deps.createClientFromRequest(r)
+	if clientErr != nil {
+		writeJSONError(w, http.StatusBadRequest, clientErr.Error())
+		return
+	}
+
 	sessionID := chi.URLParam(r, "sessionId")
 	if sessionID == "" {
 		writeJSONError(w, http.StatusBadRequest, "Missing session ID")
@@ -708,9 +815,6 @@ func (deps *HandlerDependencies) EndChatSessionHandler(w http.ResponseWriter, r 
 		jobDesc = fmt.Sprintf("General %s interview", interview.InterviewType)
 	}
 	sessionLanguage := session.SessionLanguage // Use session language for evaluation
-
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
 
 	score, feedback, err := aiClient.EvaluateAnswersWithContext(questions, userAnswers, jobDesc, sessionLanguage)
 	if err != nil {

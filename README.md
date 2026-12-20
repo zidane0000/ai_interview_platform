@@ -74,6 +74,29 @@ cd .. && go build -o app
 # Serves both frontend and API on :8080
 ```
 
+## Self-Hosting with Your Own Model
+
+This project does not ship with a hosted model. Whoever deploys it chooses the model and pays for it, or runs one locally for free.
+
+1. Copy `.env.example` to `.env`.
+2. Set `AI_PROVIDER` and `AI_MODEL`, plus a key or base URL.
+3. Start the server. Every visitor now uses this model, and the key never leaves the server.
+
+**Free, fully local with Ollama:**
+```bash
+ollama pull llama3.1
+AI_PROVIDER=openai OPENAI_BASE_URL=http://localhost:11434/v1 AI_MODEL=llama3.1 go run main.go
+```
+
+`AI_PROVIDER=openai` works with any OpenAI-compatible API: OpenAI, OpenRouter, Groq, vLLM, LM Studio and Ollama. `OPENAI_API_KEY` is optional when `OPENAI_BASE_URL` points to a keyless server.
+
+When a server-side model is set, the first-visit API key prompt is skipped. The frontend reads the mode from `GET /api/ai/config`. That endpoint returns the provider and model name, but never keys or the base URL. AI errors sent to the browser are generic; details stay in the server log.
+
+**Which model a request uses:**
+1. A key the visitor saved in Settings (BYOK), unless `AI_ALLOW_CLIENT_KEYS=false`
+2. The server-side model (`AI_PROVIDER` / `AI_MODEL`)
+3. Mock AI
+
 ## BYOK Configuration
 
 ### Supported Providers
@@ -87,8 +110,8 @@ cd .. && go build -o app
 ### How BYOK Works
 
 1. **User enters API key** in Settings or first-time prompt
-2. **Key stored in browser** (LocalStorage) - never sent to our servers
-3. **Every AI request** includes key in HTTPS header
+2. **Key stored in browser** (LocalStorage) - the server never stores it
+3. **Every AI request** sends the key to this app's server in an HTTPS header; the server forwards it to the provider
 4. **Backend creates ephemeral client** - used once, discarded immediately
 5. **User pays provider directly** - no markup, full cost control
 
@@ -101,6 +124,8 @@ In Settings, configure:
 - **Custom Base URL (optional):** e.g., `https://api.groq.com/openai/v1`
 
 Leave base URL empty for standard OpenAI.
+
+**The custom base URL is off by default.** A visitor-chosen URL lets anyone make the server send requests to any host, including private network addresses (SSRF). The server rejects requests that carry one unless the deployer sets `AI_ALLOW_CLIENT_BASE_URL=true`. Enable it only on a trusted network. For a public deployment, set the endpoint on the server with `OPENAI_BASE_URL` instead.
 
 ## Tech Stack
 
@@ -156,8 +181,18 @@ ai-interview-platform/
 | `PORT` | `8080` | HTTP server port |
 | `DATABASE_URL` | *(none)* | PostgreSQL connection (uses memory if not set) |
 | `SHUTDOWN_TIMEOUT` | `30s` | Graceful shutdown timeout |
+| `AI_PROVIDER` | *(none)* | Server-side model: `openai` (any OpenAI-compatible API) or `gemini`. `mock` is the same as unset; to force mock AI for everyone, also set `AI_ALLOW_CLIENT_KEYS=false` |
+| `AI_MODEL` | *(none)* | Model name; required when `AI_PROVIDER` is `openai` or `gemini` |
+| `OPENAI_API_KEY` | *(none)* | Key for `AI_PROVIDER=openai`; optional for keyless servers such as Ollama |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint for the server-side model |
+| `GEMINI_API_KEY` | *(none)* | Key for `AI_PROVIDER=gemini` |
+| `AI_REQUEST_TIMEOUT` | `60s` | Timeout for one AI call, with a unit (e.g. `90s`, `5m`). The server write timeout and the browser wait time are this + 30s |
+| `AI_ALLOW_CLIENT_KEYS` | `true` | Use keys that visitors save in the browser (BYOK). Must be `true` or `false` |
+| `AI_ALLOW_CLIENT_BASE_URL` | `false` | Accept a visitor-chosen base URL. Enabling it allows SSRF; see above |
 
-**Note:** With BYOK, you don't need to configure AI provider keys on the server. Users provide their own keys via the UI.
+See `.env.example` for complete examples. Invalid AI settings stop the server at startup with an error that names the variable.
+
+**Note:** Without `AI_PROVIDER`, the server has no model of its own. Visitors use their own keys via the UI, or mock AI.
 
 **Frontend environment variables:**
 - Automatically configured for monorepo deployment
@@ -176,6 +211,7 @@ All API routes are prefixed with `/api`:
 - `POST /api/chat/:sessionId/end` - End session and get evaluation
 - `POST /api/evaluation` - Submit traditional evaluation
 - `GET /api/evaluation/:id` - Get evaluation results
+- `GET /api/ai/config` - AI mode for the frontend (server-side model or BYOK; no secrets)
 - `GET /health` - Health check
 
 ## Deployment
@@ -258,13 +294,15 @@ All AI responses will be mock/canned responses. Perfect for development and test
 - Enter your OpenAI/Gemini API key
 - Keys stored in your browser only
 
-**Option 2: Via Environment (For Testing)**
+**Option 2: Server-side model**
 ```bash
+export AI_PROVIDER=openai
 export OPENAI_API_KEY=sk-your-key-here
+export AI_MODEL=gpt-4o-mini
 go run main.go
 ```
 
-Note: UI-provided keys (BYOK) take precedence over environment variables.
+Note: UI-provided keys (BYOK) take precedence over the server-side model. See [Self-Hosting with Your Own Model](#self-hosting-with-your-own-model).
 
 ### Database Options
 
@@ -302,6 +340,7 @@ go run main.go
 ## Security
 
 **API Key Handling:**
+- Server-side keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`) stay on the server and are never sent to the browser
 - User keys stored in browser LocalStorage only
 - Transmitted via HTTPS headers (encrypted)
 - Backend creates ephemeral clients (never persisted)

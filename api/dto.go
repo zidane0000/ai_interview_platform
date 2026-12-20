@@ -89,6 +89,19 @@ type SendMessageResponseDTO struct {
 	SessionStatus string          `json:"session_status"` // "active" or "completed"
 }
 
+// --- AI config DTO ---
+
+// AIConfigResponseDTO describes how the server picks an AI model. It never includes keys.
+type AIConfigResponseDTO struct {
+	ServerConfigured   bool   `json:"server_configured"` // true when AI_PROVIDER/AI_MODEL are set (self-host mode)
+	Provider           string `json:"provider,omitempty"`
+	Model              string `json:"model,omitempty"`
+	AllowClientKeys    bool   `json:"allow_client_keys"`     // whether user keys in request headers are honored
+	AllowClientBaseURL bool   `json:"allow_client_base_url"` // whether a user-chosen OpenAI-compatible base URL is honored
+	// RequestTimeoutSeconds is AI_REQUEST_TIMEOUT, so the browser can wait at least as long as the server
+	RequestTimeoutSeconds int `json:"request_timeout_seconds"`
+}
+
 // --- Error DTO ---
 type ErrorResponseDTO struct {
 	Error   string `json:"error"`

@@ -92,16 +92,27 @@ func NewGeminiProvider(apiKey string, config *AIConfig) *GeminiProvider {
 	}
 }
 
-// --- ProviderAdapter interface implementation ---
-
-// SetAuth is a no-op for Gemini (uses URL parameter instead)
-func (p *GeminiProvider) SetAuth(req *http.Request) {
-	// Gemini uses API key in URL, not header
+// modelName resolves the model: request model, then configured DefaultModel
+// (AI_MODEL in self-host mode), then the Gemini built-in default.
+func (p *GeminiProvider) modelName(requested string) string {
+	if model := p.GetModelName(requested, ""); model != "" {
+		return model
+	}
+	return defaultGeminiModel
 }
 
-// GetEndpointURL returns the full URL with API key for Gemini endpoints
+// --- ProviderAdapter interface implementation ---
+
+// SetAuth sends the Gemini API key in the x-goog-api-key header.
+// A header, unlike a ?key= query parameter, does not end up in URLs that
+// net/http includes in error messages and logs.
+func (p *GeminiProvider) SetAuth(req *http.Request) {
+	req.Header.Set("x-goog-api-key", p.apiKey)
+}
+
+// GetEndpointURL returns the full URL for Gemini endpoints (no credentials)
 func (p *GeminiProvider) GetEndpointURL(endpoint string) string {
-	return p.baseURL + endpoint + "?key=" + p.apiKey
+	return p.baseURL + endpoint
 }
 
 // --- Provider-specific methods ---
@@ -163,7 +174,7 @@ func (p *GeminiProvider) GenerateResponse(ctx context.Context, req *ChatRequest)
 		SafetySettings: p.getDefaultSafetySettings(),
 	}
 
-	model := p.GetModelName(req.Model, defaultGeminiModel)
+	model := p.modelName(req.Model)
 	endpoint := fmt.Sprintf("/models/%s:generateContent", model)
 
 	respData, err := p.MakeRequest(ctx, p, endpoint, geminiReq)
@@ -232,7 +243,7 @@ func (p *GeminiProvider) GenerateInterviewQuestions(ctx context.Context, req *Qu
 				Content: systemPrompt + fmt.Sprintf("\n\nGenerate %d interview questions based on this job description: %s", req.NumQuestions, req.JobDescription),
 			},
 		},
-		Model:       p.GetModelName("", defaultGeminiModel),
+		Model:       p.modelName(""),
 		MaxTokens:   2000,
 		Temperature: 0.7,
 	}
@@ -267,7 +278,7 @@ func (p *GeminiProvider) EvaluateAnswers(ctx context.Context, req *EvaluationReq
 				Content: systemPrompt + "\n\n" + userContent,
 			},
 		},
-		Model:       p.GetModelName("", defaultGeminiModel),
+		Model:       p.modelName(""),
 		MaxTokens:   3000,
 		Temperature: 0.3,
 	}
@@ -314,7 +325,7 @@ func (p *GeminiProvider) ValidateCredentials(ctx context.Context) error {
 		},
 	}
 
-	model := p.GetModelName("", defaultGeminiModel)
+	model := p.modelName("")
 	endpoint := fmt.Sprintf("/models/%s:generateContent", model)
 	_, err := p.MakeRequest(ctx, p, endpoint, testReq)
 	return err

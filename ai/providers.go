@@ -37,7 +37,9 @@ func NewDefaultAIConfig() *AIConfig {
 
 // ValidateConfig validates the AI configuration
 func ValidateConfig(config *AIConfig) error {
-	if config.OpenAIAPIKey == "" && config.GeminiAPIKey == "" && config.DefaultProvider != ProviderMock {
+	// An OpenAI-compatible base URL without a key is valid (keyless local servers such as Ollama)
+	hasOpenAI := config.OpenAIAPIKey != "" || config.OpenAIBaseURL != ""
+	if !hasOpenAI && config.GeminiAPIKey == "" && config.DefaultProvider != ProviderMock {
 		return fmt.Errorf("at least one AI provider API key must be configured, or use mock provider")
 	}
 
@@ -45,7 +47,7 @@ func ValidateConfig(config *AIConfig) error {
 		return fmt.Errorf("invalid default provider: %s", config.DefaultProvider)
 	}
 
-	if config.DefaultProvider == ProviderOpenAI && config.OpenAIAPIKey == "" {
+	if config.DefaultProvider == ProviderOpenAI && !hasOpenAI {
 		return fmt.Errorf("OpenAI API key required when using OpenAI as default provider")
 	}
 

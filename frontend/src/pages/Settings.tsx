@@ -22,6 +22,7 @@ import {
   setGeminiKey,
   getOpenAIBaseURL,
   setOpenAIBaseURL,
+  clearOpenAIBaseURL,
   getSelectedProvider,
   setSelectedProvider,
   clearAllKeys,
@@ -29,13 +30,17 @@ import {
   validateGeminiKey,
   type AIProvider,
 } from '../utils/apiKeyStorage';
+import { useAIServerConfig } from '../services/aiConfig';
 
 function Settings() {
   const navigate = useNavigate();
+  const serverConfig = useAIServerConfig();
 
   const [provider, setProvider] = useState<AIProvider>('mock');
   const [openaiKey, setOpenaiKeyState] = useState('');
   const [openaiBaseURL, setOpenaiBaseURLState] = useState('');
+  // Saved value at load time; keeps the field visible while the user clears it
+  const [hadSavedBaseURL] = useState(() => !!getOpenAIBaseURL());
   const [geminiKey, setGeminiKeyState] = useState('');
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
@@ -74,9 +79,11 @@ function Settings() {
       }
       setOpenAIKey(openaiKey);
 
-      // Save custom base URL if provided (optional)
+      // Save custom base URL if provided (optional); an empty field clears a saved one
       if (openaiBaseURL) {
         setOpenAIBaseURL(openaiBaseURL);
+      } else {
+        clearOpenAIBaseURL();
       }
     } else if (provider === 'gemini') {
       if (!geminiKey) {
@@ -126,13 +133,26 @@ function Settings() {
           Bring Your Own Key (BYOK)
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
-          Use your own AI provider API keys. Keys are stored locally in your browser only and never sent to our servers.
+          Use your own AI provider API keys. Keys are stored in this browser only.
         </Typography>
+
+        {serverConfig?.server_configured && (
+          <Alert severity="success" sx={{ mb: 3 }}>
+            This server provides its own model ({serverConfig.provider}/{serverConfig.model}). You don't need a key.
+            {serverConfig.allow_client_keys && ' A key you save here is used instead of the server model.'}
+          </Alert>
+        )}
+
+        {serverConfig && !serverConfig.allow_client_keys && (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            This server ignores keys saved in the browser.
+          </Alert>
+        )}
 
         <Alert severity="info" sx={{ mb: 3 }}>
           <strong>Privacy:</strong> Your API keys are stored in your browser's LocalStorage only.
-          They are sent directly to AI providers (OpenAI/Google) via encrypted HTTPS.
-          Our backend never stores your keys.
+          With each AI request they are sent over HTTPS to this app's server, which forwards them to the AI provider.
+          The server does not store your keys.
         </Alert>
 
         {saved && (
@@ -188,17 +208,27 @@ function Settings() {
               sx={{ mb: 2 }}
             />
 
-            <Typography variant="subtitle2" gutterBottom>
-              Custom API Base URL (Optional)
-            </Typography>
-            <TextField
-              fullWidth
-              type="text"
-              placeholder="https://api.openai.com/v1"
-              value={openaiBaseURL}
-              onChange={(e) => setOpenaiBaseURLState(e.target.value)}
-              helperText="Leave empty for OpenAI, or use custom OpenAI-compatible endpoint (Together.ai, Groq, etc.)"
-            />
+            {/* Show the field when the server accepts it, or when a saved value must be cleared */}
+            {(serverConfig?.allow_client_base_url || hadSavedBaseURL) && (
+              <>
+                <Typography variant="subtitle2" gutterBottom>
+                  Custom API Base URL (Optional)
+                </Typography>
+                <TextField
+                  fullWidth
+                  type="text"
+                  placeholder="https://api.openai.com/v1"
+                  value={openaiBaseURL}
+                  onChange={(e) => setOpenaiBaseURLState(e.target.value)}
+                  error={serverConfig !== null && serverConfig.allow_client_keys && !serverConfig.allow_client_base_url}
+                  helperText={
+                    serverConfig !== null && serverConfig.allow_client_keys && !serverConfig.allow_client_base_url
+                      ? 'This server does not accept a custom base URL. Clear this field and save, or requests will fail.'
+                      : 'Leave empty for OpenAI, or use custom OpenAI-compatible endpoint (Together.ai, Groq, etc.)'
+                  }
+                />
+              </>
+            )}
           </Box>
         )}
 

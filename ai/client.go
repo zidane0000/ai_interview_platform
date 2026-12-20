@@ -24,7 +24,8 @@ func NewAIClient(cfg *AIConfig) (*AIClient, error) {
 
 	switch cfg.DefaultProvider {
 	case ProviderOpenAI:
-		if cfg.OpenAIAPIKey == "" {
+		// A key is optional for keyless OpenAI-compatible servers (e.g. local Ollama)
+		if cfg.OpenAIAPIKey == "" && cfg.OpenAIBaseURL == "" {
 			return nil, fmt.Errorf("OpenAI API key required")
 		}
 		provider = NewOpenAIProvider(cfg.OpenAIAPIKey, cfg)

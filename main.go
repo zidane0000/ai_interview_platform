@@ -105,6 +105,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Log the AI mode (never log keys or the base URL)
+	if cfg.ServerAIEnabled() {
+		utils.Infof("AI: server-side model %s/%s (self-host mode)", cfg.AIProvider, cfg.AIModel)
+	} else {
+		utils.Infof("AI: no server-side model; using user keys from the browser or mock (set AI_PROVIDER and AI_MODEL to self-host)")
+	}
+
 	// Log the backend being used
 	if data.GlobalStore.GetBackend() == data.BackendDatabase {
 		utils.Infof("Using PostgreSQL database backend")
@@ -129,8 +136,10 @@ func main() {
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Each AI handler makes one AI call; leave headroom above AI_REQUEST_TIMEOUT
+		// so slow models (e.g. local ones) are not cut off mid-response
+		WriteTimeout: cfg.AIRequestTimeout + 30*time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 	// Start server in a goroutine
 	go func() {

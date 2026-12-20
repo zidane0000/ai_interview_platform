@@ -71,3 +71,13 @@ export interface SendMessageResponse {
   ai_response?: ChatMessage;
   session_status: string;
 }
+
+// Server AI mode from GET /api/ai/config (never contains keys)
+export interface AIServerConfig {
+  server_configured: boolean; // true when the deployer set AI_PROVIDER/AI_MODEL (self-host mode)
+  provider?: string;
+  model?: string;
+  allow_client_keys: boolean; // whether keys saved in this browser are used
+  allow_client_base_url: boolean; // whether a custom OpenAI-compatible base URL is accepted
+  request_timeout_seconds: number; // server AI_REQUEST_TIMEOUT
+}

@@ -54,7 +54,7 @@ func TestNewGeminiProvider(t *testing.T) {
 	}
 }
 
-// TestGeminiProvider_SetAuth verifies no auth header is set (Gemini uses URL param)
+// TestGeminiProvider_SetAuth verifies the key goes in x-goog-api-key, not Authorization
 func TestGeminiProvider_SetAuth(t *testing.T) {
 	config := &AIConfig{RequestTimeout: 30 * time.Second}
 	provider := NewGeminiProvider("test-api-key", config)
@@ -62,14 +62,15 @@ func TestGeminiProvider_SetAuth(t *testing.T) {
 	req, _ := http.NewRequest("POST", "https://api.example.com/test", nil)
 	provider.SetAuth(req)
 
-	// Gemini should NOT set Authorization header (uses URL param instead)
-	authHeader := req.Header.Get("Authorization")
-	if authHeader != "" {
+	if got := req.Header.Get("x-goog-api-key"); got != "test-api-key" {
+		t.Errorf("Expected x-goog-api-key 'test-api-key', got '%s'", got)
+	}
+	if authHeader := req.Header.Get("Authorization"); authHeader != "" {
 		t.Errorf("Expected no Authorization header for Gemini, got '%s'", authHeader)
 	}
 }
 
-// TestGeminiProvider_GetEndpointURL verifies URL construction with API key
+// TestGeminiProvider_GetEndpointURL verifies URL construction never includes the API key
 func TestGeminiProvider_GetEndpointURL(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -83,14 +84,14 @@ func TestGeminiProvider_GetEndpointURL(t *testing.T) {
 			baseURL:     "https://generativelanguage.googleapis.com/v1beta",
 			apiKey:      "my-api-key",
 			endpoint:    "/models/gemini-pro:generateContent",
-			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=my-api-key",
+			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent",
 		},
 		{
 			name:        "custom base URL",
 			baseURL:     "https://custom.api.com",
 			apiKey:      "custom-key",
 			endpoint:    "/test",
-			expectedURL: "https://custom.api.com/test?key=custom-key",
+			expectedURL: "https://custom.api.com/test",
 		},
 	}
 
@@ -317,9 +318,12 @@ func TestGeminiProvider_GenerateResponse(t *testing.T) {
 				if r.Method != "POST" {
 					t.Errorf("Expected POST, got %s", r.Method)
 				}
-				// Verify API key in URL
-				if !strings.Contains(r.URL.RawQuery, "key=") {
-					t.Error("Expected API key in URL query")
+				// Verify API key in header, not in URL
+				if r.Header.Get("x-goog-api-key") == "" {
+					t.Error("Expected API key in x-goog-api-key header")
+				}
+				if strings.Contains(r.URL.RawQuery, "key=") {
+					t.Error("API key must not be in the URL query")
 				}
 
 				w.WriteHeader(tc.serverStatus)
@@ -677,7 +681,7 @@ func TestGeminiProvider_ModelFallback(t *testing.T) {
 	}
 	provider := NewGeminiProvider("test-key", config)
 
-	// Request without model should use "gemini-1.5-flash" as the Gemini default
+	// Request without model should use the configured DefaultModel (AI_MODEL in self-host mode)
 	req := &ChatRequest{
 		Messages: []Message{{Role: "user", Content: "test"}},
 	}
@@ -687,9 +691,20 @@ func TestGeminiProvider_ModelFallback(t *testing.T) {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 
-	// Gemini provider uses "gemini-1.5-flash" as its default
-	if !strings.Contains(receivedEndpoint, "gemini-1.5-flash") {
-		t.Errorf("Expected endpoint to contain 'gemini-1.5-flash', got '%s'", receivedEndpoint)
+	if !strings.Contains(receivedEndpoint, "custom-model") {
+		t.Errorf("Expected endpoint to contain 'custom-model', got '%s'", receivedEndpoint)
+	}
+
+	// Without a configured DefaultModel, fall back to the Gemini built-in default
+	provider = NewGeminiProvider("test-key", &AIConfig{
+		GeminiBaseURL:  server.URL,
+		RequestTimeout: 10 * time.Second,
+	})
+	if _, err := provider.GenerateResponse(context.Background(), req); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if !strings.Contains(receivedEndpoint, defaultGeminiModel) {
+		t.Errorf("Expected endpoint to contain '%s', got '%s'", defaultGeminiModel, receivedEndpoint)
 	}
 }
 
@@ -764,12 +779,13 @@ func TestGeminiProvider_ResponseWithoutUsageMetadata(t *testing.T) {
 	}
 }
 
-// TestGeminiProvider_APIKeyInURL verifies API key is passed in URL
-func TestGeminiProvider_APIKeyInURL(t *testing.T) {
-	var receivedQuery string
+// TestGeminiProvider_APIKeyInHeader verifies the API key is sent in a header and not in the URL
+func TestGeminiProvider_APIKeyInHeader(t *testing.T) {
+	var receivedQuery, receivedKey string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedQuery = r.URL.RawQuery
+		receivedKey = r.Header.Get("x-goog-api-key")
 
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{
@@ -794,7 +810,32 @@ func TestGeminiProvider_APIKeyInURL(t *testing.T) {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 
-	if !strings.Contains(receivedQuery, "key=my-secret-api-key") {
-		t.Errorf("Expected API key in query string, got '%s'", receivedQuery)
+	if receivedKey != "my-secret-api-key" {
+		t.Errorf("Expected API key in x-goog-api-key header, got '%s'", receivedKey)
+	}
+	if strings.Contains(receivedQuery, "my-secret-api-key") {
+		t.Errorf("API key must not be in the query string, got '%s'", receivedQuery)
+	}
+}
+
+// TestMakeRequest_TransportErrorHidesURL verifies transport errors do not carry the request URL.
+// The dial error may still name host:port; that stays in server logs (handlers send generic errors).
+func TestMakeRequest_TransportErrorHidesURL(t *testing.T) {
+	// Nothing listens on this port, so the request fails at the transport level
+	provider := NewGeminiProvider("secret-key-123", &AIConfig{
+		GeminiBaseURL:  "http://127.0.0.1:1/private-path",
+		RequestTimeout: 2 * time.Second,
+	})
+
+	_, err := provider.GenerateResponse(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: "user", Content: "test"}},
+	})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, secret := range []string{"secret-key-123", "private-path"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaks %q: %v", secret, err)
+		}
 	}
 }

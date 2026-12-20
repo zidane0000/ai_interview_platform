@@ -14,6 +14,7 @@ import { mockApi } from './mockApi';
 import { logger } from '../utils/logger';
 import { retryApiCall } from './retryService';
 import { getOpenAIKey, getGeminiKey, getOpenAIBaseURL } from '../utils/apiKeyStorage';
+import { aiRequestTimeoutMs } from './aiConfig';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 const USE_MOCK_DATA = import.meta.env.VITE_USE_MOCK_DATA === 'true';
@@ -23,8 +24,11 @@ const api = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 10000, // 10 seconds timeout
+  timeout: 10000, // 10 seconds timeout for plain data calls
 });
+// AI calls can take much longer, especially with local models. They pass their own
+// timeout from aiRequestTimeoutMs(), which follows the server's AI_REQUEST_TIMEOUT.
+
 
 // Request interceptor - Add BYOK API keys to headers
 api.interceptors.request.use(  (config) => {
@@ -116,7 +120,7 @@ const realApi = {
 
   // Submit evaluation
   submitEvaluation: async (data: SubmitEvaluationRequest): Promise<Evaluation> => {
-    const response = await api.post<Evaluation>('/evaluation', data);
+    const response = await api.post<Evaluation>('/evaluation', data, { timeout: await aiRequestTimeoutMs() });
     return response.data;
   },
 
@@ -130,7 +134,7 @@ const realApi = {
   startChatSession: async (interviewId: string, options?: StartChatSessionRequest): Promise<ChatInterviewSession> => {
     return retryApiCall(
       async () => {
-        const response = await api.post<ChatInterviewSession>(`/interviews/${interviewId}/chat/start`, options || {});
+        const response = await api.post<ChatInterviewSession>(`/interviews/${interviewId}/chat/start`, options || {}, { timeout: await aiRequestTimeoutMs() });
         return response.data;
       },
       `/interviews/${interviewId}/chat/start`,
@@ -142,7 +146,7 @@ const realApi = {
   sendMessage: async (sessionId: string, data: SendMessageRequest): Promise<SendMessageResponse> => {
     return retryApiCall(
       async () => {
-        const response = await api.post<SendMessageResponse>(`/chat/${sessionId}/message`, data);
+        const response = await api.post<SendMessageResponse>(`/chat/${sessionId}/message`, data, { timeout: await aiRequestTimeoutMs() });
         return response.data;
       },
       `/chat/${sessionId}/message`,
@@ -156,7 +160,7 @@ const realApi = {
   },
 
   endChatSession: async (sessionId: string): Promise<Evaluation> => {
-    const response = await api.post<Evaluation>(`/chat/${sessionId}/end`);
+    const response = await api.post<Evaluation>(`/chat/${sessionId}/end`, undefined, { timeout: await aiRequestTimeoutMs() });
     return response.data;
   },
 };

@@ -79,6 +79,19 @@ func TestNewAIClient(t *testing.T) {
 			errorMsg:    "at least one AI provider API key must be configured",
 		},
 		{
+			name: "OpenAI-compatible base URL without key (keyless local server)",
+			config: &AIConfig{
+				DefaultProvider:  ProviderOpenAI,
+				DefaultModel:     "llama3.1",
+				OpenAIBaseURL:    "http://localhost:11434/v1",
+				MaxRetries:       2,
+				RequestTimeout:   60 * time.Second,
+				DefaultMaxTokens: 1000,
+				DefaultTemp:      0.7,
+			},
+			expectError: false,
+		},
+		{
 			name: "missing Gemini key",
 			config: &AIConfig{
 				DefaultProvider:  ProviderGemini,

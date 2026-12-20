@@ -14,11 +14,9 @@ import (
 // Config is injected from main.go to avoid loading configuration multiple times
 // frontendHandler is optional - if provided, serves SPA at root
 func SetupRouter(cfg *config.Config, frontendHandler http.Handler) http.Handler {
-	// BYOK pattern: AI clients created per-request from user-provided keys
-	// No shared client needed - see createClientFromRequest() in handlers.go
-
-	// Create handler dependencies (currently empty - BYOK uses per-request clients)
-	deps := NewHandlerDependencies()
+	// AI clients are created per request: user keys (BYOK), then the server-side
+	// model (self-host mode), then mock. See createClientFromRequest() in handlers.go
+	deps := NewHandlerDependencies(cfg)
 
 	r := chi.NewRouter()
 
@@ -58,6 +56,9 @@ func SetupRouter(cfg *config.Config, frontendHandler http.Handler) http.Handler 
 			// TODO: Add custom 404 response for chat endpoints
 			http.NotFound(w, r)
 		}))
+
+		// AI mode discovery for the frontend (no secrets)
+		r.Get("/ai/config", deps.AIConfigHandler)
 
 		// Interview routes
 		r.Route("/interviews", func(r chi.Router) {
