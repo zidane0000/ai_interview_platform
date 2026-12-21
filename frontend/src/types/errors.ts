@@ -7,6 +7,9 @@ export interface AppError {
   type: 'network' | 'validation' | 'server' | 'client' | 'timeout';
   code?: string;
   userMessage: string;
+  // True when userMessage came from the backend and says what to fix
+  // (for example "The AI provider rejected the API key")
+  serverProvided?: boolean;
   devMessage?: string;
   recoverable: boolean;
   retryCount?: number;

@@ -40,11 +40,12 @@ func spaHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
 
-		// Try to open the file
-		_, err := frontendDist.Open(path)
-		if err != nil {
-			// File doesn't exist, serve index.html for SPA routing
-			r.URL.Path = "/"
+		// Serve real files only. Missing paths and directories get index.html, so React
+		// Router handles them and http.FileServer never renders a directory listing.
+		if path != "" {
+			if info, err := fs.Stat(frontendDist, path); err != nil || info.IsDir() {
+				r.URL.Path = "/"
+			}
 		}
 
 		fileServer.ServeHTTP(w, r)
@@ -129,7 +130,7 @@ func main() {
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      90 * time.Second, // above the 60s AI call timeout in api/handlers.go
 		IdleTimeout:       60 * time.Second,
 	}
 	// Start server in a goroutine

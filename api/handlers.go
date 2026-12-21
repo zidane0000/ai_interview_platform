@@ -2,11 +2,18 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/zidane0000/ai-interview-platform/ai"
@@ -14,15 +21,32 @@ import (
 	"github.com/zidane0000/ai-interview-platform/utils"
 )
 
-// HandlerDependencies contains all dependencies needed by handlers
-// Currently empty - AI clients are created per-request from user-provided keys (BYOK)
+// Input limits. The router also caps every request body at 1 MB.
+const (
+	maxCandidateNameLen = 255 // matches the varchar(255) column
+	maxQuestions        = 50
+	maxQuestionLen      = 2000
+	maxJobDescLen       = 20000
+	maxMessageLen       = 10000
+	maxAnswers          = 100
+	maxAnswerLen        = 10000
+)
+
+// aiRequestTimeout bounds one AI provider call. The HTTP server's WriteTimeout
+// (see main.go) must stay above it, or responses are cut off.
+const aiRequestTimeout = 60 * time.Second
+
+// HandlerDependencies contains dependencies needed by the AI handlers.
+// AI clients themselves are created per request from user-provided keys (BYOK).
 type HandlerDependencies struct {
-	// Future: Add shared dependencies here (e.g., cache, metrics, etc.)
+	// allowPrivateBaseURL lets a user-supplied X-OpenAI-Base-URL reach private and
+	// loopback addresses (for example a local Ollama). Off by default to prevent SSRF.
+	allowPrivateBaseURL bool
 }
 
 // NewHandlerDependencies creates a new handler dependencies container
-func NewHandlerDependencies() *HandlerDependencies {
-	return &HandlerDependencies{}
+func NewHandlerDependencies(allowPrivateBaseURL bool) *HandlerDependencies {
+	return &HandlerDependencies{allowPrivateBaseURL: allowPrivateBaseURL}
 }
 
 // Helper: parse integer query parameter with default value
@@ -58,67 +82,207 @@ func writeJSONError(w http.ResponseWriter, status int, msg string, details ...st
 	}
 }
 
-// createClientFromRequest creates an AI client from request headers (BYOK pattern)
-// Reads X-OpenAI-Key, X-Gemini-Key, and X-OpenAI-Base-URL headers from frontend
-// Supports custom OpenAI-compatible endpoints (Together.ai, Groq, etc.)
-// Falls back to mock provider if no keys provided (free demo mode)
-func createClientFromRequest(r *http.Request) *ai.AIClient {
-	openaiKey := r.Header.Get("X-OpenAI-Key")
-	geminiKey := r.Header.Get("X-Gemini-Key")
-	openaiBaseURL := r.Header.Get("X-OpenAI-Base-URL") // Custom endpoint support
+// writeInternalError logs the real error and sends a generic message.
+// Raw storage errors can reveal table names, constraints and SQL.
+func writeInternalError(w http.ResponseWriter, msg string, err error) {
+	utils.Errorf("%s: %v", msg, err)
+	writeJSONError(w, http.StatusInternalServerError, msg)
+}
 
-	// Determine provider based on which key is provided
-	var provider string
-	var model string
-
-	if openaiKey != "" {
-		provider = ai.ProviderOpenAI
-		model = "gpt-4"
-	} else if geminiKey != "" {
-		provider = ai.ProviderGemini
-		model = "gemini-pro"
+// writeAIError reports an AI provider failure without its raw details.
+// Upstream errors can echo request data or name internal hosts, so details stay in the log.
+func writeAIError(w http.ResponseWriter, action string, err error) {
+	var statusErr *ai.StatusError
+	var netErr net.Error
+	if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden || statusErr.StatusCode == http.StatusBadRequest) {
+		// Auth error bodies can echo part of the user's key ("Incorrect API key provided: sk-ab***yz");
+		// Gemini reports a bad key as 400
+		utils.Errorf("%s: AI provider returned status %d", action, statusErr.StatusCode)
 	} else {
-		// No user keys - use mock provider (free demo mode)
-		provider = ai.ProviderMock
-		model = "mock-model"
+		utils.Errorf("%s: %v", action, err)
 	}
 
-	// Create ephemeral AI client for this request only
-	cfg := &ai.AIConfig{
-		OpenAIAPIKey:     openaiKey,
-		GeminiAPIKey:     geminiKey,
-		OpenAIBaseURL:    openaiBaseURL, // Custom endpoint (e.g., Together.ai, Groq)
-		DefaultProvider:  provider,
-		DefaultModel:     model,
-		MaxRetries:       2,
-		RequestTimeout:   60 * time.Second,
+	switch {
+	case errors.Is(err, ai.ErrBlockedAddress):
+		writeJSONError(w, http.StatusBadRequest, "The custom API base URL points to a private or local network address, which this server does not allow")
+	case errors.Is(err, context.Canceled):
+		// The client went away; nobody reads this response
+		writeJSONError(w, http.StatusServiceUnavailable, "Request cancelled")
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		writeJSONError(w, http.StatusGatewayTimeout, "The AI provider did not respond in time. Please try again")
+	case errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden):
+		writeJSONError(w, http.StatusBadGateway, "The AI provider rejected the API key. Check your key in Settings")
+	case errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests:
+		writeJSONError(w, http.StatusTooManyRequests, "The AI provider's rate limit or quota was reached. Please wait and try again")
+	case errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest:
+		// Gemini answers an invalid key with 400 (API_KEY_INVALID); other 400s are usually
+		// a model that does not accept the request parameters
+		writeJSONError(w, http.StatusBadGateway, "The AI provider rejected the request. Check your API key and model in Settings")
+	case errors.Is(err, ai.ErrResponseTooLarge):
+		writeJSONError(w, http.StatusBadGateway, "The AI provider's response was too large")
+	case errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound:
+		writeJSONError(w, http.StatusBadGateway, "The AI provider could not find the model or endpoint. Check the model name and base URL in Settings")
+	default:
+		writeJSONError(w, http.StatusBadGateway, "The AI provider returned an error. Please try again")
+	}
+}
+
+// modelNamePattern accepts provider model IDs such as "gpt-4.1-mini",
+// "gemini-flash-latest" or "meta-llama/llama-3.1-70b-instruct"
+var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$`)
+
+// errBadAIRequest marks client errors in the AI headers; its message is safe to show
+type errBadAIRequest struct{ msg string }
+
+func (e errBadAIRequest) Error() string { return e.msg }
+
+// validateClientBaseURL checks a user-supplied OpenAI-compatible base URL.
+// The real SSRF protection is the dial-time check in the AI client, which also covers
+// DNS names that resolve to private addresses; this check gives early, clear errors.
+func validateClientBaseURL(raw string, allowPrivate bool) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", errBadAIRequest{"Custom API base URL must be an absolute URL, such as https://api.groq.com/openai/v1"}
+	}
+	if u.Scheme != "https" && !(allowPrivate && u.Scheme == "http") {
+		return "", errBadAIRequest{"Custom API base URL must use https"}
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errBadAIRequest{"Custom API base URL must not contain credentials, a query or a fragment"}
+	}
+	if !allowPrivate {
+		host := u.Hostname()
+		if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+			return "", errBadAIRequest{"Custom API base URL must not point to localhost"}
+		}
+		if ip := net.ParseIP(host); ip != nil && !ai.IsPublicIP(ip) {
+			return "", errBadAIRequest{"Custom API base URL must not point to a private or local network address"}
+		}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// newMockClient returns the mock AI client used in demo mode (no keys)
+func newMockClient() *ai.AIClient {
+	client, err := ai.NewAIClient(&ai.AIConfig{
+		DefaultProvider:  ai.ProviderMock,
+		DefaultModel:     "mock-model",
+		RequestTimeout:   aiRequestTimeout,
 		DefaultMaxTokens: 1000,
 		DefaultTemp:      0.7,
+	})
+	if err != nil {
+		// The mock config is static, so this is a programming error
+		panic(fmt.Sprintf("mock AI client config is invalid: %v", err))
+	}
+	return client
+}
+
+// createClientFromRequest creates an AI client from request headers (BYOK pattern).
+// Headers: X-OpenAI-Key or X-Gemini-Key, optional X-OpenAI-Base-URL (OpenAI-compatible
+// endpoints such as Groq or Together.ai) and optional X-AI-Model.
+// Without a key it returns the mock provider (free demo mode). Invalid headers return
+// an errBadAIRequest; the caller answers 400 instead of silently switching to mock.
+func (deps *HandlerDependencies) createClientFromRequest(r *http.Request) (*ai.AIClient, error) {
+	openaiKey := strings.TrimSpace(r.Header.Get("X-OpenAI-Key"))
+	geminiKey := strings.TrimSpace(r.Header.Get("X-Gemini-Key"))
+	model := strings.TrimSpace(r.Header.Get("X-AI-Model"))
+
+	if openaiKey == "" && geminiKey == "" {
+		return newMockClient(), nil
+	}
+
+	if model != "" && (!modelNamePattern.MatchString(model) || strings.Contains(model, "..")) {
+		return nil, errBadAIRequest{"Invalid model name"}
+	}
+
+	cfg := &ai.AIConfig{
+		MaxRetries:       0,
+		RequestTimeout:   aiRequestTimeout,
+		DefaultMaxTokens: 1000,
+		DefaultTemp:      0.7,
+		DefaultModel:     model,
+	}
+
+	if openaiKey != "" {
+		cfg.DefaultProvider = ai.ProviderOpenAI
+		cfg.OpenAIAPIKey = openaiKey
+		if cfg.DefaultModel == "" {
+			cfg.DefaultModel = ai.DefaultOpenAIModel
+		}
+		if rawBaseURL := r.Header.Get("X-OpenAI-Base-URL"); strings.TrimSpace(rawBaseURL) != "" {
+			baseURL, err := validateClientBaseURL(rawBaseURL, deps.allowPrivateBaseURL)
+			if err != nil {
+				return nil, err
+			}
+			cfg.OpenAIBaseURL = baseURL
+			cfg.BlockPrivateNetworks = !deps.allowPrivateBaseURL
+		}
+	} else {
+		// The Gemini model name becomes part of the URL path
+		if strings.Contains(model, "/") {
+			return nil, errBadAIRequest{"Invalid Gemini model name"}
+		}
+		cfg.DefaultProvider = ai.ProviderGemini
+		cfg.GeminiAPIKey = geminiKey
 	}
 
 	client, err := ai.NewAIClient(cfg)
 	if err != nil {
-		// Fall back to mock on error
-		utils.Warningf("Failed to create AI client with user keys, falling back to mock: %v", err)
-		mockCfg := &ai.AIConfig{
-			DefaultProvider: ai.ProviderMock,
-			DefaultModel:    "mock-model",
-		}
-		client, _ = ai.NewAIClient(mockCfg)
+		utils.Warningf("Failed to create AI client from request headers: %v", err)
+		return nil, errBadAIRequest{"Invalid AI provider settings"}
 	}
+	return client, nil
+}
 
-	return client
+// clientOrError creates the AI client and writes a 400 response on failure
+func (deps *HandlerDependencies) clientOrError(w http.ResponseWriter, r *http.Request) (*ai.AIClient, bool) {
+	client, err := deps.createClientFromRequest(r)
+	if err != nil {
+		var badReq errBadAIRequest
+		if errors.As(err, &badReq) {
+			writeJSONError(w, http.StatusBadRequest, badReq.msg)
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "Invalid AI provider settings")
+		}
+		return nil, false
+	}
+	return client, true
+}
+
+// validateInterviewRequest checks sizes so oversized input fails with 400, not a database error
+func validateInterviewRequest(req *CreateInterviewRequestDTO) string {
+	req.CandidateName = strings.TrimSpace(req.CandidateName)
+	switch {
+	case req.CandidateName == "" || len(req.Questions) == 0:
+		return "Missing candidate_name or questions"
+	case utf8.RuneCountInString(req.CandidateName) > maxCandidateNameLen:
+		return fmt.Sprintf("candidate_name must be at most %d characters", maxCandidateNameLen)
+	case len(req.Questions) > maxQuestions:
+		return fmt.Sprintf("At most %d questions are allowed", maxQuestions)
+	case utf8.RuneCountInString(req.JobDescription) > maxJobDescLen:
+		return fmt.Sprintf("job_description must be at most %d characters", maxJobDescLen)
+	}
+	for _, q := range req.Questions {
+		if strings.TrimSpace(q) == "" {
+			return "Questions must not be empty"
+		}
+		if utf8.RuneCountInString(q) > maxQuestionLen {
+			return fmt.Sprintf("Each question must be at most %d characters", maxQuestionLen)
+		}
+	}
+	return ""
 }
 
 // CreateInterviewHandler handles POST /interviews
 func CreateInterviewHandler(w http.ResponseWriter, r *http.Request) {
 	var req CreateInterviewRequestDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid JSON", err.Error())
+		writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-	if req.CandidateName == "" || len(req.Questions) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "Missing candidate_name or questions")
+	if msg := validateInterviewRequest(&req); msg != "" {
+		writeJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 
@@ -141,95 +305,78 @@ func CreateInterviewHandler(w http.ResponseWriter, r *http.Request) {
 	interviewLanguage := data.GetValidatedLanguage(req.InterviewLanguage)
 
 	// Generate unique ID and create interview record
-	interviewID := data.GenerateID()
 	interview := &data.Interview{
-		ID:                interviewID,
+		ID:                data.GenerateID(),
 		CandidateName:     req.CandidateName,
 		Questions:         req.Questions,
 		InterviewType:     req.InterviewType,
 		InterviewLanguage: interviewLanguage,
-		JobDescription:    req.JobDescription, // Add job description (optional)
+		JobDescription:    req.JobDescription,
 		CreatedAt:         time.Now(),
 		UpdatedAt:         time.Now(),
 	}
-	// Store interview in hybrid store
-	err := data.GlobalStore.CreateInterview(interview)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to create interview", err.Error())
+	if err := data.GlobalStore.CreateInterview(interview); err != nil {
+		writeInternalError(w, "Failed to create interview", err)
 		return
 	}
 
-	resp := InterviewResponseDTO{
+	writeJSON(w, http.StatusCreated, toInterviewDTO(interview))
+}
+
+func toInterviewDTO(interview *data.Interview) InterviewResponseDTO {
+	return InterviewResponseDTO{
 		ID:                interview.ID,
 		CandidateName:     interview.CandidateName,
 		Questions:         interview.Questions,
 		InterviewType:     interview.InterviewType,
 		InterviewLanguage: interview.InterviewLanguage,
-		JobDescription:    interview.JobDescription, // Include job description in response
+		JobDescription:    interview.JobDescription,
 		CreatedAt:         interview.CreatedAt,
 	}
-	writeJSON(w, http.StatusCreated, resp)
 }
 
 // ListInterviewsHandler handles GET /interviews
 func ListInterviewsHandler(w http.ResponseWriter, r *http.Request) {
-	// Parse query parameters for pagination, filtering, and sorting
+	query := r.URL.Query()
+
+	// Limit, page and sort values are normalized and bounded by the store
 	opts := data.ListInterviewsOptions{
-		Limit:  parseIntQuery(r, "limit", 10),
-		Offset: parseIntQuery(r, "offset", 0),
-		Page:   parseIntQuery(r, "page", 0),
+		Limit:         parseIntQuery(r, "limit", data.DefaultListLimit),
+		Offset:        parseIntQuery(r, "offset", 0),
+		Page:          parseIntQuery(r, "page", 0),
+		CandidateName: query.Get("candidate_name"),
+		Status:        query.Get("status"),
+		SortBy:        query.Get("sort_by"),
+		SortOrder:     query.Get("sort_order"),
 	}
 
-	// Parse filtering parameters
-	if candidateName := r.URL.Query().Get("candidate_name"); candidateName != "" {
-		opts.CandidateName = candidateName
-	}
-	if status := r.URL.Query().Get("status"); status != "" {
-		opts.Status = status
-	}
-	if dateFrom := r.URL.Query().Get("date_from"); dateFrom != "" {
+	if dateFrom := query.Get("date_from"); dateFrom != "" {
 		if parsed, err := time.Parse("2006-01-02", dateFrom); err == nil {
 			opts.DateFrom = parsed
 		}
 	}
-	if dateTo := r.URL.Query().Get("date_to"); dateTo != "" {
+	if dateTo := query.Get("date_to"); dateTo != "" {
 		if parsed, err := time.Parse("2006-01-02", dateTo); err == nil {
-			opts.DateTo = parsed
+			// date_to is inclusive of the whole day: filter on "before the next day"
+			opts.DateTo = parsed.AddDate(0, 0, 1)
 		}
 	}
 
-	// Parse sorting parameters
-	if sortBy := r.URL.Query().Get("sort_by"); sortBy != "" {
-		opts.SortBy = sortBy
-	}
-	if sortOrder := r.URL.Query().Get("sort_order"); sortOrder != "" {
-		opts.SortOrder = sortOrder
-	}
-	// Fetch interviews from memory store with options
 	result, err := data.GlobalStore.GetInterviewsWithOptions(opts)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to fetch interviews", err.Error())
+		writeInternalError(w, "Failed to fetch interviews", err)
 		return
 	}
-	// Convert to DTOs
+
 	interviewDTOs := make([]InterviewResponseDTO, len(result.Interviews))
 	for i, interview := range result.Interviews {
-		interviewDTOs[i] = InterviewResponseDTO{
-			ID:                interview.ID,
-			CandidateName:     interview.CandidateName,
-			Questions:         interview.Questions,
-			InterviewType:     interview.InterviewType,
-			InterviewLanguage: interview.InterviewLanguage,
-			JobDescription:    interview.JobDescription, // Include job description
-			CreatedAt:         interview.CreatedAt,
-		}
+		interviewDTOs[i] = toInterviewDTO(interview)
 	}
 
-	resp := ListInterviewsResponseDTO{
+	writeJSON(w, http.StatusOK, ListInterviewsResponseDTO{
 		Interviews: interviewDTOs,
 		Total:      result.Total,
-	}
-	writeJSON(w, http.StatusOK, resp)
+	})
 }
 
 // GetInterviewHandler handles GET /interviews/{id}
@@ -240,76 +387,68 @@ func GetInterviewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get interview from memory store
 	interview, err := data.GlobalStore.GetInterview(id)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Interview not found")
 		return
 	}
 
-	resp := InterviewResponseDTO{
-		ID:                interview.ID,
-		CandidateName:     interview.CandidateName,
-		Questions:         interview.Questions,
-		InterviewType:     interview.InterviewType,
-		InterviewLanguage: interview.InterviewLanguage,
-		JobDescription:    interview.JobDescription, // Include job description
-		CreatedAt:         interview.CreatedAt,
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, toInterviewDTO(interview))
 }
 
 // SubmitEvaluationHandler handles POST /evaluation
 func (deps *HandlerDependencies) SubmitEvaluationHandler(w http.ResponseWriter, r *http.Request) {
 	var req SubmitEvaluationRequestDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid JSON", err.Error())
+		writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 	if req.InterviewID == "" || len(req.Answers) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "Missing interview_id or answers")
 		return
 	}
-	// Validate interview exists before creating evaluation
+	if len(req.Answers) > maxAnswers {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("At most %d answers are allowed", maxAnswers))
+		return
+	}
+	for _, answer := range req.Answers {
+		if utf8.RuneCountInString(answer) > maxAnswerLen {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Each answer must be at most %d characters", maxAnswerLen))
+			return
+		}
+	}
+
+	aiClient, ok := deps.clientOrError(w, r)
+	if !ok {
+		return
+	}
+
 	interview, err := data.GlobalStore.GetInterview(req.InterviewID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Interview not found")
 		return
 	}
 
-	// Convert answers map to arrays for AI evaluation
+	// Map answers from the request ("question_<index>") to the question order
 	questions := interview.Questions
 	answers := make([]string, len(questions))
-
-	// Map answers from the request to the questions order
 	for i := range questions {
-		answerKey := fmt.Sprintf("question_%d", i)
-		if answer, exists := req.Answers[answerKey]; exists {
-			answers[i] = answer
-		} else {
-			answers[i] = "" // Empty answer if not provided
-		}
+		answers[i] = req.Answers[fmt.Sprintf("question_%d", i)]
 	}
-	// Generate AI evaluation using the same method as chat evaluation
+
 	jobDesc := interview.JobDescription
 	if jobDesc == "" {
 		jobDesc = fmt.Sprintf("General %s interview", interview.InterviewType)
 	}
-	interviewLanguage := interview.InterviewLanguage // Use interview language for evaluation
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
-	score, feedback, err := aiClient.EvaluateAnswersWithContext(questions, answers, jobDesc, interviewLanguage)
+	score, feedback, err := aiClient.EvaluateAnswersWithContext(r.Context(), questions, answers, jobDesc, interview.InterviewLanguage)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate evaluation")
+		writeAIError(w, "Failed to generate evaluation", err)
 		return
 	}
 
-	// Create evaluation record
-	evaluationID := data.GenerateID()
 	evaluation := &data.Evaluation{
-		ID:          evaluationID,
+		ID:          data.GenerateID(),
 		InterviewID: req.InterviewID,
 		Answers:     req.Answers,
 		Score:       score,
@@ -317,22 +456,23 @@ func (deps *HandlerDependencies) SubmitEvaluationHandler(w http.ResponseWriter, 
 		CreatedAt:   time.Now(),
 		UpdatedAt:   time.Now(),
 	}
-
-	err = data.GlobalStore.CreateEvaluation(evaluation)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save evaluation")
+	if err := data.GlobalStore.CreateEvaluation(evaluation); err != nil {
+		writeInternalError(w, "Failed to save evaluation", err)
 		return
 	}
 
-	resp := EvaluationResponseDTO{
-		ID:          evaluationID,
-		InterviewID: req.InterviewID,
-		Answers:     req.Answers,
-		Score:       score,
-		Feedback:    feedback,
+	writeJSON(w, http.StatusOK, toEvaluationDTO(evaluation))
+}
+
+func toEvaluationDTO(evaluation *data.Evaluation) EvaluationResponseDTO {
+	return EvaluationResponseDTO{
+		ID:          evaluation.ID,
+		InterviewID: evaluation.InterviewID,
+		Answers:     evaluation.Answers,
+		Score:       evaluation.Score,
+		Feedback:    evaluation.Feedback,
 		CreatedAt:   evaluation.CreatedAt,
 	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // GetEvaluationHandler handles GET /evaluation/{id}
@@ -342,22 +482,26 @@ func GetEvaluationHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, ErrCodeBadRequest, ErrMsgMissingEvaluationID)
 		return
 	}
-	// Get evaluation from database
 	evaluation, err := data.GlobalStore.GetEvaluation(id)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Evaluation not found")
 		return
 	}
 
-	resp := EvaluationResponseDTO{
-		ID:          evaluation.ID,
-		InterviewID: evaluation.InterviewID,
-		Answers:     evaluation.Answers,
-		Score:       evaluation.Score,
-		Feedback:    evaluation.Feedback,
-		CreatedAt:   evaluation.CreatedAt,
+	writeJSON(w, http.StatusOK, toEvaluationDTO(evaluation))
+}
+
+func toMessageDTOs(messages []*data.ChatMessage) []ChatMessageDTO {
+	dtos := make([]ChatMessageDTO, len(messages))
+	for i, msg := range messages {
+		dtos[i] = ChatMessageDTO{
+			ID:        msg.ID,
+			Type:      msg.Type,
+			Content:   msg.Content,
+			Timestamp: msg.Timestamp,
+		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return dtos
 }
 
 // StartChatSessionHandler handles POST /interviews/{id}/chat/start
@@ -365,6 +509,11 @@ func (deps *HandlerDependencies) StartChatSessionHandler(w http.ResponseWriter, 
 	interviewID := chi.URLParam(r, "id")
 	if interviewID == "" {
 		writeJSONError(w, http.StatusBadRequest, "Missing interview ID")
+		return
+	}
+
+	aiClient, ok := deps.clientOrError(w, r)
+	if !ok {
 		return
 	}
 
@@ -377,82 +526,61 @@ func (deps *HandlerDependencies) StartChatSessionHandler(w http.ResponseWriter, 
 
 	// Parse optional request body for language preference
 	var req StartChatSessionRequestDTO
-	if r.ContentLength > 0 {
+	if r.ContentLength != 0 {
 		// Ignore decode errors for optional body - use interview language as fallback
 		_ = json.NewDecoder(r.Body).Decode(&req)
 	}
-	// Determine language: use request language if provided, otherwise inherit from interview
-	sessionLanguage := interview.InterviewLanguage // Default to interview language
+	sessionLanguage := interview.InterviewLanguage
 	if req.SessionLanguage != "" {
 		sessionLanguage = data.GetValidatedLanguage(req.SessionLanguage)
 	}
 
-	// Create chat session
+	// Generate the greeting before storing anything, so a failed AI call leaves no
+	// orphan session behind
 	sessionID := data.GenerateID()
+	aiResponse, err := aiClient.GenerateChatResponseWithLanguage(r.Context(), sessionID, []map[string]string{}, "", sessionLanguage)
+	if err != nil {
+		writeAIError(w, "Failed to generate AI greeting", err)
+		return
+	}
+
+	now := time.Now()
 	session := &data.ChatSession{
 		ID:              sessionID,
 		InterviewID:     interviewID,
 		SessionLanguage: sessionLanguage,
 		Status:          "active",
-		StartedAt:       time.Now(),
-		CreatedAt:       time.Now(),
-		UpdatedAt:       time.Now(),
+		StartedAt:       now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
-	err = data.GlobalStore.CreateChatSession(session)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to create chat session")
+	if err := data.GlobalStore.CreateChatSession(session); err != nil {
+		writeInternalError(w, "Failed to create chat session", err)
 		return
 	}
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
-	// Generate initial AI greeting message
-	aiResponse, err := aiClient.GenerateChatResponseWithLanguage(sessionID, []map[string]string{}, "", sessionLanguage)
-	if err != nil {
-		utils.Errorf("Failed to generate AI greeting: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate AI response", err.Error())
-		return
-	}
-
-	// Create initial AI message
-	messageID := data.GenerateID()
 	aiMessage := &data.ChatMessage{
-		ID:        messageID,
+		ID:        data.GenerateID(),
 		SessionID: sessionID,
 		Type:      "ai",
-		Content:   aiResponse, Timestamp: time.Now(), CreatedAt: time.Now(),
+		Content:   aiResponse,
+		Timestamp: now,
+		CreatedAt: now,
 	}
-
-	err = data.GlobalStore.AddChatMessage(sessionID, aiMessage)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save AI message")
+	if err := data.GlobalStore.AddChatMessage(sessionID, aiMessage); err != nil {
+		writeInternalError(w, "Failed to save AI message", err)
 		return
 	}
 
-	// Convert to DTO format
-	messages, _ := data.GlobalStore.GetChatMessages(sessionID)
-	messageDTOs := make([]ChatMessageDTO, len(messages))
-	for i, msg := range messages {
-		messageDTOs[i] = ChatMessageDTO{
-			ID:        msg.ID,
-			Type:      msg.Type,
-			Content:   msg.Content,
-			Timestamp: msg.Timestamp,
-		}
-	}
-
-	response := ChatInterviewSessionDTO{
+	writeJSON(w, http.StatusCreated, ChatInterviewSessionDTO{
 		ID:              session.ID,
 		InterviewID:     session.InterviewID,
 		SessionLanguage: session.SessionLanguage,
-		Messages:        messageDTOs,
+		Messages:        toMessageDTOs([]*data.ChatMessage{aiMessage}),
 		Status:          session.Status,
 		StartedAt:       session.StartedAt,
 		CreatedAt:       session.CreatedAt,
-	}
-
-	writeJSON(w, http.StatusCreated, response)
+	})
 }
 
 // SendMessageHandler handles POST /chat/{sessionId}/message
@@ -463,112 +591,96 @@ func (deps *HandlerDependencies) SendMessageHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	// Parse request body
 	var req SendMessageRequestDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid JSON", err.Error())
+		writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-
-	if req.Message == "" {
+	if strings.TrimSpace(req.Message) == "" {
 		writeJSONError(w, http.StatusBadRequest, "Message cannot be empty")
 		return
 	}
-
-	// Log model specification for future provider/model format implementation
-	if req.Model != "" {
-		utils.Infof("Model specified: %s (using default provider for now)", req.Model)
-		// TODO: Integrate ai.CreateProvider(req.Model, config) when multiple providers needed
+	if utf8.RuneCountInString(req.Message) > maxMessageLen {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Message must be at most %d characters", maxMessageLen))
+		return
 	}
 
-	// Validate chat session exists and is active
+	aiClient, ok := deps.clientOrError(w, r)
+	if !ok {
+		return
+	}
+
 	session, err := data.GlobalStore.GetChatSession(sessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Chat session not found")
 		return
 	}
-
 	if session.Status != "active" {
 		writeJSONError(w, http.StatusBadRequest, "Chat session is not active")
 		return
 	}
 
-	// Create user message
-	userMessageID := data.GenerateID()
-	userMessage := &data.ChatMessage{
-		ID:        userMessageID,
-		SessionID: sessionID,
-		Type:      "user", Content: req.Message,
-		Timestamp: time.Now(),
-		CreatedAt: time.Now(),
-	}
-	err = data.GlobalStore.AddChatMessage(sessionID, userMessage)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save user message")
-		return
-	}
-
-	// Get conversation history for AI context (excluding the current message)
 	messages, err := data.GlobalStore.GetChatMessages(sessionID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get chat history")
+		writeInternalError(w, "Failed to get chat history", err)
 		return
 	}
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
-	// Check if interview should end BEFORE generating AI response
-	userMessageCount := 0
+	conversationHistory := make([]map[string]string, 0, len(messages))
+	userMessageCount := 1 // the message being sent now
 	for _, msg := range messages {
 		if msg.Type == "user" {
 			userMessageCount++
 		}
+		conversationHistory = append(conversationHistory, map[string]string{
+			"role":    msg.Type,
+			"content": msg.Content,
+		})
 	}
-
 	shouldEndInterview := aiClient.ShouldEndInterview(userMessageCount)
 
-	// Build structured conversation history excluding the current user message
-	conversationHistory := make([]map[string]string, 0)
-	for _, msg := range messages {
-		// Skip the current user message we just added
-		if msg.ID != userMessage.ID {
-			conversationHistory = append(conversationHistory, map[string]string{
-				"role":    msg.Type,
-				"content": msg.Content,
-			})
-		}
-	}
-
-	// Generate AI response - use closing context if interview should end
+	// Call the AI before storing anything. If the call fails, the session is unchanged
+	// and the user can simply send the same message again without creating duplicates.
 	var aiResponse string
 	if shouldEndInterview {
-		aiResponse, err = aiClient.GenerateClosingMessageWithLanguage(sessionID, conversationHistory, req.Message, session.SessionLanguage)
+		aiResponse, err = aiClient.GenerateClosingMessageWithLanguage(r.Context(), sessionID, conversationHistory, req.Message, session.SessionLanguage)
 	} else {
-		aiResponse, err = aiClient.GenerateChatResponseWithLanguage(sessionID, conversationHistory, req.Message, session.SessionLanguage)
+		aiResponse, err = aiClient.GenerateChatResponseWithLanguage(r.Context(), sessionID, conversationHistory, req.Message, session.SessionLanguage)
 	}
 	if err != nil {
-		utils.Errorf("Failed to generate AI chat response: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate AI response", err.Error())
+		writeAIError(w, "Failed to generate AI chat response", err)
 		return
 	}
 
-	// Create AI message
-	aiMessageID := data.GenerateID()
+	now := time.Now()
+	userMessage := &data.ChatMessage{
+		ID:        data.GenerateID(),
+		SessionID: sessionID,
+		Type:      "user",
+		Content:   req.Message,
+		Timestamp: now,
+		CreatedAt: now,
+	}
+	if err := data.GlobalStore.AddChatMessage(sessionID, userMessage); err != nil {
+		writeInternalError(w, "Failed to save user message", err)
+		return
+	}
+
+	// The AI message is one tick later, so ordering by timestamp keeps the pair in order
+	aiTime := now.Add(time.Microsecond)
 	aiMessage := &data.ChatMessage{
-		ID:        aiMessageID,
+		ID:        data.GenerateID(),
 		SessionID: sessionID,
 		Type:      "ai",
-		Content:   aiResponse, Timestamp: time.Now(),
-		CreatedAt: time.Now()}
-
-	err = data.GlobalStore.AddChatMessage(sessionID, aiMessage)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save AI message")
+		Content:   aiResponse,
+		Timestamp: aiTime,
+		CreatedAt: aiTime,
+	}
+	if err := data.GlobalStore.AddChatMessage(sessionID, aiMessage); err != nil {
+		writeInternalError(w, "Failed to save AI message", err)
 		return
 	}
 
-	// Update session status if interview should end
 	if shouldEndInterview {
 		session.Status = "completed"
 		session.UpdatedAt = time.Now()
@@ -579,27 +691,13 @@ func (deps *HandlerDependencies) SendMessageHandler(w http.ResponseWriter, r *ht
 		}
 	}
 
-	// Convert to DTO format
-	userMessageDTO := ChatMessageDTO{
-		ID:        userMessage.ID,
-		Type:      userMessage.Type,
-		Content:   userMessage.Content,
-		Timestamp: userMessage.Timestamp,
-	}
-
-	aiMessageDTO := ChatMessageDTO{
-		ID:        aiMessage.ID,
-		Type:      aiMessage.Type,
-		Content:   aiMessage.Content,
-		Timestamp: aiMessage.Timestamp,
-	}
-	response := SendMessageResponseDTO{
-		Message:       userMessageDTO,
-		AIResponse:    &aiMessageDTO,
+	userDTO := toMessageDTOs([]*data.ChatMessage{userMessage})[0]
+	aiDTO := toMessageDTOs([]*data.ChatMessage{aiMessage})[0]
+	writeJSON(w, http.StatusOK, SendMessageResponseDTO{
+		Message:       userDTO,
+		AIResponse:    &aiDTO,
 		SessionStatus: session.Status,
-	}
-
-	writeJSON(w, http.StatusOK, response)
+	})
 }
 
 // GetChatSessionHandler handles GET /chat/{sessionId}
@@ -609,44 +707,52 @@ func GetChatSessionHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Missing session ID")
 		return
 	}
-	// Get chat session
 	session, err := data.GlobalStore.GetChatSession(sessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Chat session not found")
 		return
 	}
 
-	// Get all messages for the session
 	messages, err := data.GlobalStore.GetChatMessages(sessionID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get chat messages")
+		writeInternalError(w, "Failed to get chat messages", err)
 		return
 	}
 
-	// Convert to DTO format
-	messageDTOs := make([]ChatMessageDTO, len(messages))
-	for i, msg := range messages {
-		messageDTOs[i] = ChatMessageDTO{
-			ID:        msg.ID,
-			Type:      msg.Type,
-			Content:   msg.Content,
-			Timestamp: msg.Timestamp,
-		}
-	}
-	response := ChatInterviewSessionDTO{
+	writeJSON(w, http.StatusOK, ChatInterviewSessionDTO{
 		ID:              session.ID,
 		InterviewID:     session.InterviewID,
 		SessionLanguage: session.SessionLanguage,
-		Messages:        messageDTOs,
+		Messages:        toMessageDTOs(messages),
 		Status:          session.Status,
 		StartedAt:       session.StartedAt,
 		CreatedAt:       session.CreatedAt,
-	}
+	})
+}
 
-	writeJSON(w, http.StatusOK, response)
+// pairQuestionsAndAnswers pairs each user message with the interviewer message right
+// before it. Interviewer messages that got no answer (such as the closing message) are
+// left out, so question i always matches answer i.
+func pairQuestionsAndAnswers(messages []*data.ChatMessage) (questions, answers []string, answerMap map[string]string) {
+	answerMap = make(map[string]string)
+	lastQuestion := ""
+	for _, msg := range messages {
+		switch msg.Type {
+		case "ai":
+			lastQuestion = msg.Content
+		case "user":
+			answerMap[fmt.Sprintf("question_%d", len(answers))] = msg.Content
+			questions = append(questions, lastQuestion)
+			answers = append(answers, msg.Content)
+			lastQuestion = ""
+		}
+	}
+	return questions, answers, answerMap
 }
 
 // EndChatSessionHandler handles POST /chat/{sessionId}/end
+// It is idempotent: once a session has an evaluation, repeated calls return that
+// evaluation without calling the AI again.
 func (deps *HandlerDependencies) EndChatSessionHandler(w http.ResponseWriter, r *http.Request) {
 	sessionID := chi.URLParam(r, "sessionId")
 	if sessionID == "" {
@@ -654,96 +760,76 @@ func (deps *HandlerDependencies) EndChatSessionHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	// Get chat session
 	session, err := data.GlobalStore.GetChatSession(sessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "Chat session not found")
 		return
 	}
-
-	// Mark session as completed
-	session.Status = "completed"
-	session.UpdatedAt = time.Now()
-	endedAt := time.Now()
-	session.EndedAt = &endedAt
-
-	err = data.GlobalStore.UpdateChatSession(session)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to update session")
+	if session.EvaluationID != nil {
+		deps.writeExistingEvaluation(w, *session.EvaluationID)
 		return
 	}
 
-	// Get all messages for evaluation
+	aiClient, ok := deps.clientOrError(w, r)
+	if !ok {
+		return
+	}
+
 	messages, err := data.GlobalStore.GetChatMessages(sessionID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get chat messages")
+		writeInternalError(w, "Failed to get chat messages", err)
 		return
 	}
 
-	// Get interview details for context
 	interview, err := data.GlobalStore.GetInterview(session.InterviewID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get interview details")
+		writeInternalError(w, "Failed to get interview details", err)
 		return
 	}
 
-	// Convert chat messages to evaluation format
-	answers := make(map[string]string)
-	questions := make([]string, 0)
-	userAnswers := make([]string, 0)
+	questions, userAnswers, answers := pairQuestionsAndAnswers(messages)
 
-	for _, msg := range messages {
-		if msg.Type == "ai" {
-			questions = append(questions, msg.Content)
-		} else if msg.Type == "user" {
-			userAnswers = append(userAnswers, msg.Content)
-			// Map answers to question indices
-			questionIndex := len(userAnswers) - 1
-			answers[fmt.Sprintf("question_%d", questionIndex)] = msg.Content
-		}
-	}
-	// Generate evaluation using AI service with interview context
 	jobDesc := interview.JobDescription
 	if jobDesc == "" {
 		jobDesc = fmt.Sprintf("General %s interview", interview.InterviewType)
 	}
-	sessionLanguage := session.SessionLanguage // Use session language for evaluation
 
-	// Create AI client from request headers (BYOK pattern)
-	aiClient := createClientFromRequest(r)
-
-	score, feedback, err := aiClient.EvaluateAnswersWithContext(questions, userAnswers, jobDesc, sessionLanguage)
+	score, feedback, err := aiClient.EvaluateAnswersWithContext(r.Context(), questions, userAnswers, jobDesc, session.SessionLanguage)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate evaluation")
+		writeAIError(w, "Failed to generate evaluation", err)
 		return
 	}
 
-	// Create evaluation record
-	evaluationID := data.GenerateID()
+	now := time.Now()
 	evaluation := &data.Evaluation{
-		ID:          evaluationID,
-		InterviewID: session.InterviewID, Answers: answers,
-		Score:     score,
-		Feedback:  feedback,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ID:          data.GenerateID(),
+		InterviewID: session.InterviewID,
+		Answers:     answers,
+		Score:       score,
+		Feedback:    feedback,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
-	err = data.GlobalStore.CreateEvaluation(evaluation)
+	existingID, err := data.GlobalStore.CompleteChatSessionWithEvaluation(sessionID, evaluation, now)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save evaluation")
+		writeInternalError(w, "Failed to save evaluation", err)
+		return
+	}
+	if existingID != "" {
+		// A concurrent request finished first; return its evaluation
+		deps.writeExistingEvaluation(w, existingID)
 		return
 	}
 
-	// Convert to DTO format
-	response := EvaluationResponseDTO{
-		ID:          evaluation.ID,
-		InterviewID: evaluation.InterviewID,
-		Answers:     evaluation.Answers,
-		Score:       evaluation.Score,
-		Feedback:    evaluation.Feedback,
-		CreatedAt:   evaluation.CreatedAt,
-	}
+	writeJSON(w, http.StatusOK, toEvaluationDTO(evaluation))
+}
 
-	writeJSON(w, http.StatusOK, response)
+func (deps *HandlerDependencies) writeExistingEvaluation(w http.ResponseWriter, evaluationID string) {
+	evaluation, err := data.GlobalStore.GetEvaluation(evaluationID)
+	if err != nil {
+		writeInternalError(w, "Failed to load evaluation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toEvaluationDTO(evaluation))
 }

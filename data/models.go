@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // Language constants for interview support
@@ -142,14 +144,25 @@ type Evaluation struct {
 
 // ChatSession model for conversational interviews with proper GORM tags
 type ChatSession struct {
-	ID              string     `gorm:"primaryKey;type:varchar(255)" json:"id"`
-	InterviewID     string     `gorm:"type:varchar(255);not null;index" json:"interview_id"`
-	SessionLanguage string     `gorm:"column:language;type:varchar(10);not null;default:'en'" json:"session_language"` // Session language: "en" or "zh-TW"
-	Status          string     `gorm:"type:varchar(50);not null;default:'active'" json:"status"`                       // "active", "completed", "abandoned"
-	StartedAt       time.Time  `gorm:"column:created_at;autoCreateTime" json:"started_at"`                             // When session started
-	CreatedAt       time.Time  `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt       time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
-	EndedAt         *time.Time `gorm:"type:timestamp" json:"ended_at,omitempty"`
+	ID              string `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	InterviewID     string `gorm:"type:varchar(255);not null;index" json:"interview_id"`
+	SessionLanguage string `gorm:"column:language;type:varchar(10);not null;default:'en'" json:"session_language"` // Session language: "en" or "zh-TW"
+	Status          string `gorm:"type:varchar(50);not null;default:'active'" json:"status"`                       // "active", "completed", "abandoned"
+	// StartedAt is not a separate column: it always equals CreatedAt. Mapping both fields
+	// to created_at made GORM fill only one of them when reading from the database.
+	StartedAt time.Time  `gorm:"-" json:"started_at"`
+	CreatedAt time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	EndedAt   *time.Time `gorm:"type:timestamp" json:"ended_at,omitempty"`
+	// EvaluationID is set once, when the session is evaluated. It makes ending a session
+	// idempotent: a repeated end request returns the same evaluation.
+	EvaluationID *string `gorm:"type:varchar(255)" json:"evaluation_id,omitempty"`
+}
+
+// AfterFind fills StartedAt, which is not stored separately
+func (s *ChatSession) AfterFind(_ *gorm.DB) error {
+	s.StartedAt = s.CreatedAt
+	return nil
 }
 
 // ChatMessage model with proper GORM tags

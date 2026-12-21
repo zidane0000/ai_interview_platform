@@ -11,7 +11,10 @@ import (
 )
 
 // Default model for Gemini API
-const defaultGeminiModel = "gemini-1.5-flash"
+// defaultGeminiModel is used when neither the request nor the config names a model.
+// "gemini-flash-latest" is Google's alias that follows the current Flash model, so the
+// default does not break when a dated model is retired (gemini-1.5-flash was shut down in 2025).
+const defaultGeminiModel = "gemini-flash-latest"
 
 // GeminiProvider implements the AIProvider interface for Google Gemini API
 type GeminiProvider struct {
@@ -21,9 +24,10 @@ type GeminiProvider struct {
 
 // Gemini API structures
 type geminiRequest struct {
-	Contents         []geminiContent  `json:"contents"`
-	GenerationConfig *geminiGenConfig `json:"generationConfig,omitempty"`
-	SafetySettings   []geminiSafety   `json:"safetySettings,omitempty"`
+	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent  `json:"contents"`
+	GenerationConfig  *geminiGenConfig `json:"generationConfig,omitempty"`
+	SafetySettings    []geminiSafety   `json:"safetySettings,omitempty"`
 }
 
 type geminiContent struct {
@@ -94,30 +98,62 @@ func NewGeminiProvider(apiKey string, config *AIConfig) *GeminiProvider {
 
 // --- ProviderAdapter interface implementation ---
 
-// SetAuth is a no-op for Gemini (uses URL parameter instead)
+// SetAuth sends the API key in the x-goog-api-key header.
+// A header, unlike a ?key= query parameter, does not end up in URLs that
+// net/http includes in error messages and logs.
 func (p *GeminiProvider) SetAuth(req *http.Request) {
-	// Gemini uses API key in URL, not header
+	req.Header.Set("x-goog-api-key", p.apiKey)
 }
 
-// GetEndpointURL returns the full URL with API key for Gemini endpoints
+// GetEndpointURL returns the full URL for Gemini endpoints (no credentials)
 func (p *GeminiProvider) GetEndpointURL(endpoint string) string {
-	return p.baseURL + endpoint + "?key=" + p.apiKey
+	return p.baseURL + endpoint
+}
+
+// minGeminiOutputTokens is the smallest output budget sent to Gemini. Current Flash models
+// "think" before answering, and thinking tokens count against maxOutputTokens; with a
+// small cap the model can use it all on thinking and return no text. The prompts keep
+// replies short, so a larger cap does not make answers longer.
+const minGeminiOutputTokens = 4096
+
+func geminiOutputTokens(requested int) int {
+	if requested <= 0 {
+		return 0 // let the API use its default
+	}
+	if requested < minGeminiOutputTokens {
+		return minGeminiOutputTokens
+	}
+	return requested
+}
+
+// modelName resolves the model: request model, then the configured DefaultModel,
+// then the Gemini built-in default
+func (p *GeminiProvider) modelName(requested string) string {
+	if model := p.GetModelName(requested, ""); model != "" {
+		return model
+	}
+	return defaultGeminiModel
 }
 
 // --- Provider-specific methods ---
 
-func (p *GeminiProvider) convertMessages(messages []Message) []geminiContent {
+// geminiStartPrompt is the first user turn when a conversation has none yet,
+// for example when the interviewer opens the interview. Gemini rejects a request
+// with no contents, and expects the conversation to start with a user turn.
+const geminiStartPrompt = "Please start the interview."
+
+// convertMessages splits system messages into Gemini's systemInstruction and
+// converts the rest to Gemini contents ("assistant" becomes "model").
+func (p *GeminiProvider) convertMessages(messages []Message) (*geminiContent, []geminiContent) {
 	var contents []geminiContent
 	var systemMessages []string
 
-	// Single pass: collect system messages and convert others
 	for _, msg := range messages {
 		if msg.Role == "system" {
 			systemMessages = append(systemMessages, msg.Content)
 			continue
 		}
 
-		// Gemini uses "user" and "model" roles, not "assistant"
 		role := msg.Role
 		if role == "assistant" {
 			role = "model"
@@ -129,13 +165,16 @@ func (p *GeminiProvider) convertMessages(messages []Message) []geminiContent {
 		})
 	}
 
-	// Prepend system messages to first user message
-	if len(systemMessages) > 0 && len(contents) > 0 {
-		systemPrompt := strings.Join(systemMessages, "\n\n")
-		contents[0].Parts[0].Text = systemPrompt + "\n\n" + contents[0].Parts[0].Text
+	if len(contents) == 0 || contents[0].Role != "user" {
+		start := geminiContent{Parts: []geminiPart{{Text: geminiStartPrompt}}, Role: "user"}
+		contents = append([]geminiContent{start}, contents...)
 	}
 
-	return contents
+	var system *geminiContent
+	if len(systemMessages) > 0 {
+		system = &geminiContent{Parts: []geminiPart{{Text: strings.Join(systemMessages, "\n\n")}}}
+	}
+	return system, contents
 }
 
 func (p *GeminiProvider) getDefaultSafetySettings() []geminiSafety {
@@ -153,17 +192,19 @@ func (p *GeminiProvider) getDefaultSafetySettings() []geminiSafety {
 func (p *GeminiProvider) GenerateResponse(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
 	startTime := time.Now()
 
+	systemInstruction, contents := p.convertMessages(req.Messages)
 	geminiReq := &geminiRequest{
-		Contents: p.convertMessages(req.Messages),
+		SystemInstruction: systemInstruction,
+		Contents:          contents,
 		GenerationConfig: &geminiGenConfig{
 			Temperature:     req.Temperature,
 			TopP:            req.TopP,
-			MaxOutputTokens: req.MaxTokens,
+			MaxOutputTokens: geminiOutputTokens(req.MaxTokens),
 		},
 		SafetySettings: p.getDefaultSafetySettings(),
 	}
 
-	model := p.GetModelName(req.Model, defaultGeminiModel)
+	model := p.modelName(req.Model)
 	endpoint := fmt.Sprintf("/models/%s:generateContent", model)
 
 	respData, err := p.MakeRequest(ctx, p, endpoint, geminiReq)
@@ -186,6 +227,9 @@ func (p *GeminiProvider) GenerateResponse(ctx context.Context, req *ChatRequest)
 
 	candidate := geminiResp.Candidates[0]
 	if len(candidate.Content.Parts) == 0 {
+		if candidate.FinishReason == "MAX_TOKENS" {
+			return nil, fmt.Errorf("gemini response hit the output token limit before producing text")
+		}
 		return nil, fmt.Errorf("no content parts in Gemini response")
 	}
 
@@ -232,7 +276,7 @@ func (p *GeminiProvider) GenerateInterviewQuestions(ctx context.Context, req *Qu
 				Content: systemPrompt + fmt.Sprintf("\n\nGenerate %d interview questions based on this job description: %s", req.NumQuestions, req.JobDescription),
 			},
 		},
-		Model:       p.GetModelName("", defaultGeminiModel),
+		Model:       p.modelName(""),
 		MaxTokens:   2000,
 		Temperature: 0.7,
 	}
@@ -267,7 +311,7 @@ func (p *GeminiProvider) EvaluateAnswers(ctx context.Context, req *EvaluationReq
 				Content: systemPrompt + "\n\n" + userContent,
 			},
 		},
-		Model:       p.GetModelName("", defaultGeminiModel),
+		Model:       p.modelName(""),
 		MaxTokens:   3000,
 		Temperature: 0.3,
 	}
@@ -277,7 +321,10 @@ func (p *GeminiProvider) EvaluateAnswers(ctx context.Context, req *EvaluationReq
 		return nil, fmt.Errorf("failed to evaluate answers: %w", err)
 	}
 
-	evaluation := ParseEvaluationResponse(response.Content)
+	evaluation, err := ParseEvaluationResponse(response.Content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse evaluation: %w", err)
+	}
 	evaluation.TokensUsed = response.TokensUsed
 	evaluation.Provider = ProviderGemini
 	evaluation.Model = response.Model
@@ -314,7 +361,7 @@ func (p *GeminiProvider) ValidateCredentials(ctx context.Context) error {
 		},
 	}
 
-	model := p.GetModelName("", defaultGeminiModel)
+	model := p.modelName("")
 	endpoint := fmt.Sprintf("/models/%s:generateContent", model)
 	_, err := p.MakeRequest(ctx, p, endpoint, testReq)
 	return err

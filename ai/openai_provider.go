@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// DefaultOpenAIModel is used when the user does not choose a model.
+// It must support temperature and max_tokens on /chat/completions; OpenAI reasoning
+// models reject custom temperature values. Users can override it in Settings.
+const DefaultOpenAIModel = "gpt-4.1-mini"
+
 // OpenAIProvider implements the AIProvider interface for OpenAI API
 type OpenAIProvider struct {
 	BaseProvider
@@ -207,7 +212,10 @@ func (p *OpenAIProvider) EvaluateAnswers(ctx context.Context, req *EvaluationReq
 		return nil, fmt.Errorf("failed to evaluate answers: %w", err)
 	}
 
-	evaluation := ParseEvaluationResponse(response.Content)
+	evaluation, err := ParseEvaluationResponse(response.Content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse evaluation: %w", err)
+	}
 	evaluation.TokensUsed = response.TokensUsed
 	evaluation.Provider = ProviderOpenAI
 	evaluation.Model = response.Model

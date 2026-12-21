@@ -13,8 +13,17 @@ type InterviewFilters struct {
 	CandidateName string
 	Status        string
 	Type          string
-	CreatedAfter  time.Time
-	CreatedBefore time.Time
+	CreatedAfter  time.Time // inclusive
+	CreatedBefore time.Time // exclusive
+	SortBy        string    // "date", "name" or "status"; default "date"
+	SortOrder     string    // "asc" or "desc"; default "desc"
+}
+
+// interviewSortColumns allow-lists sortable columns, so user input never reaches ORDER BY directly
+var interviewSortColumns = map[string]string{
+	"date":   "created_at",
+	"name":   "LOWER(candidate_name)",
+	"status": "status",
 }
 
 // InterviewRepository interface defines the contract for interview data access
@@ -74,14 +83,24 @@ func (r *interviewRepository) List(limit, offset int, filters InterviewFilters) 
 		query = query.Where("created_at >= ?", filters.CreatedAfter)
 	}
 	if !filters.CreatedBefore.IsZero() {
-		query = query.Where("created_at <= ?", filters.CreatedBefore)
+		query = query.Where("created_at < ?", filters.CreatedBefore)
 	}
 
-	// Get total count
-	query.Count(&total)
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 
-	// Apply pagination and ordering
-	err := query.Order("created_at DESC").Limit(limit).Offset(offset).Find(&interviews).Error
+	column, ok := interviewSortColumns[filters.SortBy]
+	if !ok {
+		column = interviewSortColumns["date"]
+	}
+	direction := "DESC"
+	if filters.SortOrder == "asc" {
+		direction = "ASC"
+	}
+
+	// id as a tie-breaker keeps pages stable when sort values are equal
+	err := query.Order(column + " " + direction).Order("id " + direction).Limit(limit).Offset(offset).Find(&interviews).Error
 	return interviews, total, err
 }
 

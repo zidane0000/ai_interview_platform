@@ -17,8 +17,8 @@ func SetupRouter(cfg *config.Config, frontendHandler http.Handler) http.Handler 
 	// BYOK pattern: AI clients created per-request from user-provided keys
 	// No shared client needed - see createClientFromRequest() in handlers.go
 
-	// Create handler dependencies (currently empty - BYOK uses per-request clients)
-	deps := NewHandlerDependencies()
+	// Handler dependencies: the SSRF policy for user-supplied AI base URLs
+	deps := NewHandlerDependencies(cfg.AllowPrivateBaseURL)
 
 	r := chi.NewRouter()
 

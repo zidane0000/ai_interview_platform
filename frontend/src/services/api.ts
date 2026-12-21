@@ -13,7 +13,7 @@ import type {
 import { mockApi } from './mockApi';
 import { logger } from '../utils/logger';
 import { retryApiCall } from './retryService';
-import { getOpenAIKey, getGeminiKey, getOpenAIBaseURL } from '../utils/apiKeyStorage';
+import { getAIRequestHeaders } from '../utils/apiKeyStorage';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 const USE_MOCK_DATA = import.meta.env.VITE_USE_MOCK_DATA === 'true';
@@ -23,27 +23,17 @@ const api = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 10000, // 10 seconds timeout
+  timeout: 10000, // 10 seconds timeout for plain data calls
 });
 
-// Request interceptor - Add BYOK API keys to headers
-api.interceptors.request.use(  (config) => {
-    // Add user's API keys from LocalStorage (BYOK pattern)
-    const openaiKey = getOpenAIKey();
-    const geminiKey = getGeminiKey();
-    const openaiBaseURL = getOpenAIBaseURL();
+// AI calls can take much longer. Keep this above the backend AI timeout (60s) so the
+// backend answers first; the server write timeout is 90s.
+const AI_TIMEOUT_MS = 95000;
 
-    if (openaiKey) {
-      config.headers['X-OpenAI-Key'] = openaiKey;
-    }
-    if (geminiKey) {
-      config.headers['X-Gemini-Key'] = geminiKey;
-    }
-    // Add custom OpenAI-compatible endpoint (e.g., Together.ai, Groq, Perplexity)
-    if (openaiBaseURL) {
-      config.headers['X-OpenAI-Base-URL'] = openaiBaseURL;
-    }
-
+// Request interceptor - debug logging only. BYOK headers are added per AI call
+// (see aiRequestConfig), so keys are not sent with plain data requests.
+api.interceptors.request.use(
+  (config) => {
     logger.apiDebug(config.url || 'unknown', config.method?.toUpperCase() || 'UNKNOWN');
     return config;
   },
@@ -51,6 +41,10 @@ api.interceptors.request.use(  (config) => {
     return Promise.reject(error);
   }
 );
+
+// Request options for calls that reach the AI provider: the selected provider's
+// key headers and a timeout long enough for the model
+const aiRequestConfig = () => ({ timeout: AI_TIMEOUT_MS, headers: getAIRequestHeaders() });
 
 // Response interceptor with enhanced error handling
 api.interceptors.response.use(
@@ -72,18 +66,14 @@ api.interceptors.response.use(
   }
 );
 
-// Real API functions with retry logic for critical operations
+// Real API functions.
+// Only reads (GET) are retried automatically. POST requests are not idempotent:
+// a retry after a timeout or a 5xx could create a second interview, session or
+// message, and repeat a paid AI call.
 const realApi = {
-  // Create a new interview (CRITICAL - with retry)
   createInterview: async (data: CreateInterviewRequest): Promise<Interview> => {
-    return retryApiCall(
-      async () => {
-        const response = await api.post<Interview>('/interviews', data);
-        return response.data;
-      },
-      '/interviews',
-      'POST'
-    );
+    const response = await api.post<Interview>('/interviews', data);
+    return response.data;
   },
 
   // Get all interviews with optional query parameters for pagination, filtering, and sorting
@@ -114,9 +104,9 @@ const realApi = {
     return response.data;
   },
 
-  // Submit evaluation
+  // Submit evaluation (AI call)
   submitEvaluation: async (data: SubmitEvaluationRequest): Promise<Evaluation> => {
-    const response = await api.post<Evaluation>('/evaluation', data);
+    const response = await api.post<Evaluation>('/evaluation', data, aiRequestConfig());
     return response.data;
   },
 
@@ -126,28 +116,15 @@ const realApi = {
     return response.data;
   },
 
-  // Chat-based interview functions (CRITICAL - with retry)
+  // Chat-based interview functions (AI calls)
   startChatSession: async (interviewId: string, options?: StartChatSessionRequest): Promise<ChatInterviewSession> => {
-    return retryApiCall(
-      async () => {
-        const response = await api.post<ChatInterviewSession>(`/interviews/${interviewId}/chat/start`, options || {});
-        return response.data;
-      },
-      `/interviews/${interviewId}/chat/start`,
-      'POST'
-    );
+    const response = await api.post<ChatInterviewSession>(`/interviews/${interviewId}/chat/start`, options || {}, aiRequestConfig());
+    return response.data;
   },
 
-  // Send message (CRITICAL - with retry)
   sendMessage: async (sessionId: string, data: SendMessageRequest): Promise<SendMessageResponse> => {
-    return retryApiCall(
-      async () => {
-        const response = await api.post<SendMessageResponse>(`/chat/${sessionId}/message`, data);
-        return response.data;
-      },
-      `/chat/${sessionId}/message`,
-      'POST'
-    );
+    const response = await api.post<SendMessageResponse>(`/chat/${sessionId}/message`, data, aiRequestConfig());
+    return response.data;
   },
 
   getChatSession: async (sessionId: string): Promise<ChatInterviewSession> => {
@@ -156,7 +133,8 @@ const realApi = {
   },
 
   endChatSession: async (sessionId: string): Promise<Evaluation> => {
-    const response = await api.post<Evaluation>(`/chat/${sessionId}/end`);
+    // Safe to repeat: the backend returns the same evaluation for a session
+    const response = await api.post<Evaluation>(`/chat/${sessionId}/end`, undefined, aiRequestConfig());
     return response.data;
   },
 };

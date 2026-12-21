@@ -46,14 +46,12 @@ func NewAIClient(cfg *AIConfig) (*AIClient, error) {
 }
 
 // GenerateChatResponse generates AI response for conversational interviews
-func (c *AIClient) GenerateChatResponse(sessionID string, conversationHistory []map[string]string, userMessage string) (string, error) {
-	return c.GenerateChatResponseWithLanguage(sessionID, conversationHistory, userMessage, "en")
+func (c *AIClient) GenerateChatResponse(ctx context.Context, sessionID string, conversationHistory []map[string]string, userMessage string) (string, error) {
+	return c.GenerateChatResponseWithLanguage(ctx, sessionID, conversationHistory, userMessage, "en")
 }
 
 // GenerateChatResponseWithLanguage generates AI response with language support
-func (c *AIClient) GenerateChatResponseWithLanguage(sessionID string, conversationHistory []map[string]string, userMessage string, language string) (string, error) {
-	ctx := context.Background()
-
+func (c *AIClient) GenerateChatResponseWithLanguage(ctx context.Context, sessionID string, conversationHistory []map[string]string, userMessage string, language string) (string, error) {
 	// Build messages for the AI provider
 	messages := buildChatMessages(conversationHistory, userMessage, language, false)
 
@@ -74,14 +72,12 @@ func (c *AIClient) GenerateChatResponseWithLanguage(sessionID string, conversati
 }
 
 // GenerateClosingMessage generates a closing AI response for ending interviews
-func (c *AIClient) GenerateClosingMessage(sessionID string, conversationHistory []map[string]string, userMessage string) (string, error) {
-	return c.GenerateClosingMessageWithLanguage(sessionID, conversationHistory, userMessage, "en")
+func (c *AIClient) GenerateClosingMessage(ctx context.Context, sessionID string, conversationHistory []map[string]string, userMessage string) (string, error) {
+	return c.GenerateClosingMessageWithLanguage(ctx, sessionID, conversationHistory, userMessage, "en")
 }
 
 // GenerateClosingMessageWithLanguage generates a closing AI response with language support
-func (c *AIClient) GenerateClosingMessageWithLanguage(sessionID string, conversationHistory []map[string]string, userMessage string, language string) (string, error) {
-	ctx := context.Background()
-
+func (c *AIClient) GenerateClosingMessageWithLanguage(ctx context.Context, sessionID string, conversationHistory []map[string]string, userMessage string, language string) (string, error) {
 	// Build messages with closing context
 	messages := buildChatMessages(conversationHistory, userMessage, language, true)
 
@@ -107,17 +103,15 @@ func (c *AIClient) ShouldEndInterview(messageCount int) bool {
 }
 
 // EvaluateAnswers evaluates chat conversation and generates score and feedback
-func (c *AIClient) EvaluateAnswers(questions []string, answers []string, language string) (float64, string, error) {
-	return c.EvaluateAnswersWithContext(questions, answers, "General interview evaluation", language)
+func (c *AIClient) EvaluateAnswers(ctx context.Context, questions []string, answers []string, language string) (float64, string, error) {
+	return c.EvaluateAnswersWithContext(ctx, questions, answers, "General interview evaluation", language)
 }
 
 // EvaluateAnswersWithContext evaluates chat conversation with interview context
-func (c *AIClient) EvaluateAnswersWithContext(questions []string, answers []string, jobDesc, language string) (float64, string, error) {
+func (c *AIClient) EvaluateAnswersWithContext(ctx context.Context, questions []string, answers []string, jobDesc, language string) (float64, string, error) {
 	if len(answers) == 0 {
 		return 0.0, "No answers provided.", nil
 	}
-
-	ctx := context.Background()
 
 	// Create evaluation request using existing types
 	req := &EvaluationRequest{

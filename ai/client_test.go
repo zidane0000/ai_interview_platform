@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -94,7 +95,7 @@ func TestNewAIClient(t *testing.T) {
 		{
 			name: "invalid provider",
 			config: &AIConfig{
-				OpenAIAPIKey:     "sk-test",  // Add key so validation reaches provider check
+				OpenAIAPIKey:     "sk-test", // Add key so validation reaches provider check
 				DefaultProvider:  "invalid-provider",
 				DefaultModel:     "model",
 				MaxRetries:       2,
@@ -268,11 +269,11 @@ func TestGetCurrentModel(t *testing.T) {
 // Test buildSystemPrompt variations
 func TestBuildSystemPrompt(t *testing.T) {
 	tests := []struct {
-		name            string
-		language        string
-		isClosing       bool
+		name             string
+		language         string
+		isClosing        bool
 		expectedContains []string
-		notContains     []string
+		notContains      []string
 	}{
 		{
 			name:             "English, not closing",
@@ -334,13 +335,13 @@ func TestBuildSystemPrompt(t *testing.T) {
 // Test buildChatMessages with role conversion
 func TestBuildChatMessages(t *testing.T) {
 	tests := []struct {
-		name            string
-		history         []map[string]string
-		userMessage     string
-		language        string
-		isClosing       bool
+		name             string
+		history          []map[string]string
+		userMessage      string
+		language         string
+		isClosing        bool
 		expectedMsgCount int
-		checkRoles      map[int]string  // index -> expected role
+		checkRoles       map[int]string // index -> expected role
 	}{
 		{
 			name:             "empty history",
@@ -348,31 +349,31 @@ func TestBuildChatMessages(t *testing.T) {
 			userMessage:      "Hello",
 			language:         "en",
 			isClosing:        false,
-			expectedMsgCount: 2,  // system + user
+			expectedMsgCount: 2, // system + user
 			checkRoles:       map[int]string{0: "system", 1: "user"},
 		},
 		{
 			name: "history with ai role conversion",
 			history: []map[string]string{
-				{"role": "ai", "content": "Hi there!"},  // Should convert to "assistant"
+				{"role": "ai", "content": "Hi there!"}, // Should convert to "assistant"
 				{"role": "user", "content": "Hello"},
 			},
 			userMessage:      "How are you?",
 			language:         "en",
 			isClosing:        false,
-			expectedMsgCount: 4,  // system + ai + user + current user
+			expectedMsgCount: 4, // system + ai + user + current user
 			checkRoles:       map[int]string{0: "system", 1: "assistant", 2: "user", 3: "user"},
 		},
 		{
 			name: "history without new message",
 			history: []map[string]string{
 				{"role": "user", "content": "Question"},
-				{"role": "ai", "content": "Answer"},  // Should convert to "assistant"
+				{"role": "ai", "content": "Answer"}, // Should convert to "assistant"
 			},
-			userMessage:      "",  // Empty
+			userMessage:      "", // Empty
 			language:         "zh-TW",
 			isClosing:        false,
-			expectedMsgCount: 3,  // system + user + ai (no new message)
+			expectedMsgCount: 3, // system + user + ai (no new message)
 			checkRoles:       map[int]string{0: "system", 1: "user", 2: "assistant"},
 		},
 		{
@@ -428,7 +429,7 @@ func TestGenerateChatResponse(t *testing.T) {
 		t.Fatalf("Failed to create client: %v", err)
 	}
 
-	response, err := client.GenerateChatResponse("session1", []map[string]string{}, "Hello")
+	response, err := client.GenerateChatResponse(context.Background(), "session1", []map[string]string{}, "Hello")
 	if err != nil {
 		t.Fatalf("GenerateChatResponse failed: %v", err)
 	}
@@ -477,7 +478,7 @@ func TestGenerateChatResponseWithLanguage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response, err := client.GenerateChatResponseWithLanguage("session1", tt.history, tt.message, tt.lang)
+			response, err := client.GenerateChatResponseWithLanguage(context.Background(), "session1", tt.history, tt.message, tt.lang)
 
 			if err != nil {
 				t.Errorf("GenerateChatResponseWithLanguage failed: %v", err)
@@ -508,7 +509,7 @@ func TestGenerateClosingMessage(t *testing.T) {
 		{"role": "ai", "content": "Hi there"},
 	}
 
-	response, err := client.GenerateClosingMessage("session1", history, "Thank you")
+	response, err := client.GenerateClosingMessage(context.Background(), "session1", history, "Thank you")
 	if err != nil {
 		t.Fatalf("GenerateClosingMessage failed: %v", err)
 	}
@@ -540,7 +541,7 @@ func TestGenerateClosingMessageWithLanguage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response, err := client.GenerateClosingMessageWithLanguage("session1", history, "Goodbye", tt.lang)
+			response, err := client.GenerateClosingMessageWithLanguage(context.Background(), "session1", history, "Goodbye", tt.lang)
 
 			if err != nil {
 				t.Errorf("GenerateClosingMessageWithLanguage failed: %v", err)
@@ -564,7 +565,7 @@ func TestEvaluateAnswers(t *testing.T) {
 	questions := []string{"Tell me about yourself", "What are your strengths?"}
 	answers := []string{"I am a developer", "Problem solving"}
 
-	score, feedback, err := client.EvaluateAnswers(questions, answers, "en")
+	score, feedback, err := client.EvaluateAnswers(context.Background(), questions, answers, "en")
 	if err != nil {
 		t.Fatalf("EvaluateAnswers failed: %v", err)
 	}
@@ -592,7 +593,7 @@ func TestEvaluateAnswersWithContext(t *testing.T) {
 		answers   []string
 		jobDesc   string
 		lang      string
-		wantScore float64  // For empty answers case
+		wantScore float64 // For empty answers case
 		wantErr   bool
 	}{
 		{
@@ -632,7 +633,7 @@ func TestEvaluateAnswersWithContext(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			score, feedback, err := client.EvaluateAnswersWithContext(tt.questions, tt.answers, tt.jobDesc, tt.lang)
+			score, feedback, err := client.EvaluateAnswersWithContext(context.Background(), tt.questions, tt.answers, tt.jobDesc, tt.lang)
 
 			if tt.wantErr {
 				if err == nil {

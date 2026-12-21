@@ -42,14 +42,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write  # For uploading security results
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.26'
           cache: true
 
       - uses: actions/setup-node@v4
@@ -71,21 +70,24 @@ jobs:
         run: go mod download
 
       - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.61.0
+        # v1.61.0 does not build with Go 1.26; v1.64.8 does
+        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
 
       - name: Run golangci-lint
         run: golangci-lint run ./...
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.3
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0  # v1.1.3 does not build with Go 1.26
 
       - name: Run govulncheck
         run: govulncheck ./...
 
+      # Pinned release instead of @master. Without -no-fail, a finding fails this job;
+      # before, findings were written to a SARIF file that nothing read.
       - name: Run Gosec Security Scanner
-        uses: securego/gosec@master
+        uses: securego/gosec@v2.30.0
         with:
-          args: '-no-fail -fmt sarif -out results.sarif ./...'
+          args: '-exclude-dir=e2e ./...'
 
   secret-scanning:
     runs-on: ubuntu-latest

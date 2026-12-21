@@ -112,10 +112,10 @@ func TestOpenAIProvider_GetEndpointURL(t *testing.T) {
 // TestOpenAIProvider_convertMessages verifies message conversion
 func TestOpenAIProvider_convertMessages(t *testing.T) {
 	testCases := []struct {
-		name           string
-		input          []Message
-		expectedRoles  []string
-		expectedTexts  []string
+		name          string
+		input         []Message
+		expectedRoles []string
+		expectedTexts []string
 	}{
 		{
 			name: "single user message",
@@ -136,10 +136,10 @@ func TestOpenAIProvider_convertMessages(t *testing.T) {
 			expectedTexts: []string{"You are helpful", "Hi", "Hello!"},
 		},
 		{
-			name:           "empty messages",
-			input:          []Message{},
-			expectedRoles:  []string{},
-			expectedTexts:  []string{},
+			name:          "empty messages",
+			input:         []Message{},
+			expectedRoles: []string{},
+			expectedTexts: []string{},
 		},
 	}
 
@@ -267,7 +267,7 @@ func TestOpenAIProvider_GenerateResponse(t *testing.T) {
 				}
 
 				w.WriteHeader(tc.serverStatus)
-				w.Write([]byte(tc.serverResponse))
+				_, _ = w.Write([]byte(tc.serverResponse))
 			}))
 			defer server.Close()
 
@@ -311,10 +311,10 @@ func TestOpenAIProvider_GenerateResponse_RequestFormat(t *testing.T) {
 	var receivedRequest map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewDecoder(r.Body).Decode(&receivedRequest)
+		_ = json.NewDecoder(r.Body).Decode(&receivedRequest)
 
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"id": "test",
 			"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
 			"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
@@ -406,7 +406,7 @@ func TestOpenAIProvider_GenerateInterviewQuestions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Return a response with properly formatted questions
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"id": "test",
 			"model": "gpt-4",
 			"choices": [{
@@ -456,7 +456,7 @@ func TestOpenAIProvider_GenerateInterviewQuestions(t *testing.T) {
 func TestOpenAIProvider_EvaluateAnswers(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"id": "test",
 			"model": "gpt-4",
 			"choices": [{
@@ -525,12 +525,12 @@ func TestOpenAIProvider_ValidateCredentials(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.serverStatus)
 				if tc.serverStatus == http.StatusOK {
-					w.Write([]byte(`{
+					_, _ = w.Write([]byte(`{
 						"choices": [{"message": {"content": "ok"}}],
 						"usage": {"total_tokens": 1}
 					}`))
 				} else {
-					w.Write([]byte(`{"error": {"message": "Invalid key"}}`))
+					_, _ = w.Write([]byte(`{"error": {"message": "Invalid key"}}`))
 				}
 			}))
 			defer server.Close()
@@ -557,7 +557,7 @@ func TestOpenAIProvider_ValidateCredentials(t *testing.T) {
 func TestOpenAIProvider_IsHealthy(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"choices": [{"message": {"content": "ok"}}],
 			"usage": {"total_tokens": 1}
 		}`))
@@ -616,11 +616,11 @@ func TestOpenAIProvider_ModelFallback(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]interface{}
-		json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		receivedModel = req["model"].(string)
 
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
 			"usage": {"total_tokens": 1}
 		}`))
