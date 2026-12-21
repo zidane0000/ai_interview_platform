@@ -20,8 +20,6 @@ import (
 func setupTestRouter() http.Handler {
 	testConfig := &config.Config{
 		Port:            "8080",
-		OpenAIAPIKey:    "test-openai-key",
-		GeminiAPIKey:    "test-gemini-key",
 		ShutdownTimeout: 30 * time.Second,
 	}
 	// No frontend handler needed for tests (nil)

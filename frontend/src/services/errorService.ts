@@ -37,6 +37,18 @@ export const DEV_MESSAGES = {
 } as const;
 
 /**
+ * Reads the "error" field of a backend JSON error response.
+ * The backend only puts user-safe text there; raw details stay in its log.
+ */
+function getServerMessage(error: object): string | undefined {
+  const message = (error as { response?: { data?: { error?: unknown } } }).response?.data?.error;
+  if (typeof message === 'string' && message.length > 0 && message.length <= 300) {
+    return message;
+  }
+  return undefined;
+}
+
+/**
  * Creates a standardized AppError from various error types
  */
 export function createAppError(
@@ -66,14 +78,31 @@ export function createAppError(
   // Handle API response errors
   if (error && typeof error === 'object' && 'status' in error) {
     const status = error.status as number;
-    
+    const serverMessage = getServerMessage(error);
+
+    // AI provider problems (bad key, rate limit, timeout): the backend sends a
+    // message written for users, which says what to fix
+    if (serverMessage && (status === 429 || status === 502 || status === 504)) {
+      return {
+        type: status === 504 ? 'timeout' : 'server',
+        code: `HTTP_${status}`,
+        userMessage: serverMessage,
+        serverProvided: true,
+        devMessage: isDevelopment ? `HTTP ${status}: ${serverMessage}` : undefined,
+        recoverable: true,
+        timestamp,
+        context,
+      };
+    }
+
     if (status >= 400 && status < 500) {
       return {
         type: 'validation',
         code: `HTTP_${status}`,
-        userMessage: status === 404 ? 
-          "The requested information wasn't found." : 
-          FRIENDLY_MESSAGES.validation,
+        userMessage: status === 404 ?
+          "The requested information wasn't found." :
+          serverMessage || FRIENDLY_MESSAGES.validation,
+        serverProvided: status !== 404 && !!serverMessage,
         devMessage: isDevelopment ? `HTTP ${status}: ${JSON.stringify(error)}` : undefined,
         recoverable: status !== 404,
         timestamp,
@@ -128,6 +157,10 @@ export function getContextualMessage(
   error: AppError,
   action?: 'createInterview' | 'sendMessage' | 'loadData'
 ): string {
+  // A specific backend message beats a generic one for the page
+  if (error.serverProvided) {
+    return error.userMessage;
+  }
   if (action && FRIENDLY_MESSAGES[action]) {
     return FRIENDLY_MESSAGES[action];
   }

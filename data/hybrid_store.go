@@ -14,6 +14,7 @@ package data
 import (
 	"fmt"
 	"os"
+	"time"
 )
 
 // StoreBackend defines the type of backend storage
@@ -80,11 +81,15 @@ func (h *HybridStore) GetInterview(id string) (*Interview, error) {
 
 // GetInterviewsWithOptions retrieves interviews with pagination, filtering, and sorting
 func (h *HybridStore) GetInterviewsWithOptions(options ListInterviewsOptions) (*ListInterviewsResult, error) {
+	options = options.normalized()
+
 	if h.backend == BackendDatabase && h.dbService != nil {
 		// Convert to database filters
 		filters := InterviewFilters{
 			CandidateName: options.CandidateName,
 			Status:        options.Status,
+			SortBy:        options.SortBy,
+			SortOrder:     options.SortOrder,
 		}
 		if !options.DateFrom.IsZero() {
 			filters.CreatedAfter = options.DateFrom
@@ -110,7 +115,7 @@ func (h *HybridStore) GetInterviewsWithOptions(options ListInterviewsOptions) (*
 		return &ListInterviewsResult{
 			Interviews: interviews,
 			Total:      int(total),
-			Page:       (options.Offset / options.Limit) + 1,
+			Page:       options.Page,
 			Limit:      options.Limit,
 			TotalPages: totalPages,
 		}, nil
@@ -162,6 +167,16 @@ func (h *HybridStore) UpdateChatSession(session *ChatSession) error {
 		return h.dbService.ChatSessionRepo.Update(session.ID, updates)
 	}
 	return h.memoryStore.UpdateChatSession(session)
+}
+
+// CompleteChatSessionWithEvaluation stores the evaluation and marks the session completed,
+// atomically and at most once per session. When the session already has an evaluation,
+// it stores nothing and returns the existing evaluation ID.
+func (h *HybridStore) CompleteChatSessionWithEvaluation(sessionID string, evaluation *Evaluation, endedAt time.Time) (string, error) {
+	if h.backend == BackendDatabase && h.dbService != nil {
+		return h.dbService.ChatSessionRepo.CompleteWithEvaluation(sessionID, evaluation, endedAt)
+	}
+	return h.memoryStore.CompleteChatSessionWithEvaluation(sessionID, evaluation, endedAt)
 }
 
 // AddChatMessage adds a message to a chat session

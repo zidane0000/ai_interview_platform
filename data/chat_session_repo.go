@@ -26,7 +26,11 @@ type ChatSessionRepository interface {
 	Delete(id string) error
 	AddMessage(sessionID string, message *ChatMessage) error
 	GetMessages(sessionID string) ([]*ChatMessage, error)
+	CompleteWithEvaluation(sessionID string, evaluation *Evaluation, endedAt time.Time) (existingEvaluationID string, err error)
 }
+
+// errSessionAlreadyEvaluated rolls back CompleteWithEvaluation when another request won
+var errSessionAlreadyEvaluated = errors.New("chat session already evaluated")
 
 // chatSessionRepository implements ChatSessionRepository interface
 type chatSessionRepository struct {
@@ -128,4 +132,51 @@ func (r *chatSessionRepository) GetMessages(sessionID string) ([]*ChatMessage, e
 	var messages []*ChatMessage
 	err := r.db.Where("session_id = ?", sessionID).Order("timestamp ASC").Find(&messages).Error
 	return messages, err
+}
+
+// CompleteWithEvaluation stores the evaluation and marks the session completed, atomically.
+// Only the first call for a session succeeds. Later calls (a double-click, a retry, or a
+// concurrent request) store nothing and return the ID of the evaluation that won.
+func (r *chatSessionRepository) CompleteWithEvaluation(sessionID string, evaluation *Evaluation, endedAt time.Time) (string, error) {
+	var existingID string
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		evaluation.CreatedAt = now
+		evaluation.UpdatedAt = now
+		if err := tx.Create(evaluation).Error; err != nil {
+			return err
+		}
+
+		// The row lock taken by this UPDATE serializes concurrent requests; the
+		// "evaluation_id IS NULL" condition lets only the first one through.
+		res := tx.Model(&ChatSession{}).
+			Where("id = ? AND evaluation_id IS NULL", sessionID).
+			Updates(map[string]interface{}{
+				"evaluation_id": evaluation.ID,
+				"status":        "completed",
+				"ended_at":      endedAt,
+				"updated_at":    now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			var session ChatSession
+			if err := tx.Where("id = ?", sessionID).First(&session).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errors.New("chat session not found")
+				}
+				return err
+			}
+			if session.EvaluationID != nil {
+				existingID = *session.EvaluationID
+			}
+			return errSessionAlreadyEvaluated
+		}
+		return nil
+	})
+	if errors.Is(err, errSessionAlreadyEvaluated) {
+		return existingID, nil
+	}
+	return "", err
 }

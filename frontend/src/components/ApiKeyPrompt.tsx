@@ -56,8 +56,8 @@ function ApiKeyPrompt() {
         return;
       }
       // Pass custom base URL to validation (relaxed validation for custom endpoints)
-      if (!validateOpenAIKey(openaiKey, openaiBaseURL)) {
-        if (openaiBaseURL) {
+      if (!validateOpenAIKey(openaiKey, openaiBaseURL.trim())) {
+        if (openaiBaseURL.trim()) {
           setError('Invalid API key format (minimum 10 characters)');
         } else {
           setError('Invalid OpenAI API key (should start with sk-)');
@@ -67,8 +67,8 @@ function ApiKeyPrompt() {
       setOpenAIKey(openaiKey);
 
       // Save custom base URL if provided
-      if (openaiBaseURL) {
-        setOpenAIBaseURL(openaiBaseURL);
+      if (openaiBaseURL.trim()) {
+        setOpenAIBaseURL(openaiBaseURL.trim());
       }
 
       setSelectedProvider('openai');
@@ -138,7 +138,7 @@ function ApiKeyPrompt() {
               placeholder="https://api.openai.com/v1"
               value={openaiBaseURL}
               onChange={(e) => setOpenaiBaseURLState(e.target.value)}
-              helperText="Leave empty for OpenAI, or use Together.ai, Groq, etc."
+              helperText="Leave empty for OpenAI, or use an https endpoint such as Together.ai or Groq (set the model in Settings)"
               sx={{ mb: 2 }}
             />
           </Box>
@@ -166,9 +166,9 @@ function ApiKeyPrompt() {
         )}
 
         <Alert severity="info">
-          <strong>Privacy:</strong> Your API key is stored locally in your browser only.
-          It's sent directly to {tab === 'openai' ? 'OpenAI' : 'Google'} via HTTPS.
-          We never store or see your keys.
+          <strong>Privacy:</strong> Your API key is stored in this browser only.
+          With each AI request it is sent over HTTPS to this app's server, which forwards it to{' '}
+          {tab === 'openai' ? 'OpenAI' : 'Google'} and does not store or log it.
         </Alert>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 3, flexDirection: 'column', gap: 1 }}>

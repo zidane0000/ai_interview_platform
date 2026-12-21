@@ -54,7 +54,7 @@ func TestNewGeminiProvider(t *testing.T) {
 	}
 }
 
-// TestGeminiProvider_SetAuth verifies no auth header is set (Gemini uses URL param)
+// TestGeminiProvider_SetAuth verifies the key goes in x-goog-api-key, not Authorization
 func TestGeminiProvider_SetAuth(t *testing.T) {
 	config := &AIConfig{RequestTimeout: 30 * time.Second}
 	provider := NewGeminiProvider("test-api-key", config)
@@ -62,14 +62,16 @@ func TestGeminiProvider_SetAuth(t *testing.T) {
 	req, _ := http.NewRequest("POST", "https://api.example.com/test", nil)
 	provider.SetAuth(req)
 
-	// Gemini should NOT set Authorization header (uses URL param instead)
+	if got := req.Header.Get("x-goog-api-key"); got != "test-api-key" {
+		t.Errorf("Expected x-goog-api-key 'test-api-key', got '%s'", got)
+	}
 	authHeader := req.Header.Get("Authorization")
 	if authHeader != "" {
 		t.Errorf("Expected no Authorization header for Gemini, got '%s'", authHeader)
 	}
 }
 
-// TestGeminiProvider_GetEndpointURL verifies URL construction with API key
+// TestGeminiProvider_GetEndpointURL verifies URL construction never includes the API key
 func TestGeminiProvider_GetEndpointURL(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -83,14 +85,14 @@ func TestGeminiProvider_GetEndpointURL(t *testing.T) {
 			baseURL:     "https://generativelanguage.googleapis.com/v1beta",
 			apiKey:      "my-api-key",
 			endpoint:    "/models/gemini-pro:generateContent",
-			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=my-api-key",
+			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent",
 		},
 		{
 			name:        "custom base URL",
 			baseURL:     "https://custom.api.com",
 			apiKey:      "custom-key",
 			endpoint:    "/test",
-			expectedURL: "https://custom.api.com/test?key=custom-key",
+			expectedURL: "https://custom.api.com/test",
 		},
 	}
 
@@ -114,16 +116,15 @@ func TestGeminiProvider_GetEndpointURL(t *testing.T) {
 // TestGeminiProvider_convertMessages verifies message conversion
 func TestGeminiProvider_convertMessages(t *testing.T) {
 	testCases := []struct {
-		name          string
-		input         []Message
-		expectedRoles []string
-		checkContent  func(t *testing.T, contents []geminiContent)
+		name           string
+		input          []Message
+		expectedRoles  []string
+		expectedSystem string // "" means no systemInstruction
+		checkContent   func(t *testing.T, contents []geminiContent)
 	}{
 		{
-			name: "user message only",
-			input: []Message{
-				{Role: "user", Content: "Hello"},
-			},
+			name:          "user message only",
+			input:         []Message{{Role: "user", Content: "Hello"}},
 			expectedRoles: []string{"user"},
 			checkContent: func(t *testing.T, contents []geminiContent) {
 				if contents[0].Parts[0].Text != "Hello" {
@@ -138,58 +139,58 @@ func TestGeminiProvider_convertMessages(t *testing.T) {
 				{Role: "assistant", Content: "Hello!"},
 			},
 			expectedRoles: []string{"user", "model"},
-			checkContent: func(t *testing.T, contents []geminiContent) {
-				if contents[1].Role != "model" {
-					t.Errorf("Expected 'model' role, got '%s'", contents[1].Role)
-				}
-			},
 		},
 		{
-			name: "system message prepended to first user message",
+			name: "system message goes to systemInstruction",
 			input: []Message{
 				{Role: "system", Content: "Be helpful"},
 				{Role: "user", Content: "Hello"},
 			},
-			expectedRoles: []string{"user"},
+			expectedRoles:  []string{"user"},
+			expectedSystem: "Be helpful",
 			checkContent: func(t *testing.T, contents []geminiContent) {
-				// System message should be prepended to user message
-				if len(contents) != 1 {
-					t.Errorf("Expected 1 content (system merged), got %d", len(contents))
-					return
-				}
-				if !strings.Contains(contents[0].Parts[0].Text, "Be helpful") {
-					t.Error("Expected system message to be prepended")
-				}
-				if !strings.Contains(contents[0].Parts[0].Text, "Hello") {
-					t.Error("Expected user message to be present")
+				if contents[0].Parts[0].Text != "Hello" {
+					t.Errorf("Expected user text unchanged, got '%s'", contents[0].Parts[0].Text)
 				}
 			},
 		},
 		{
-			name: "multiple system messages",
+			name: "multiple system messages are joined",
 			input: []Message{
 				{Role: "system", Content: "First instruction"},
 				{Role: "system", Content: "Second instruction"},
 				{Role: "user", Content: "Question"},
 			},
-			expectedRoles: []string{"user"},
+			expectedRoles:  []string{"user"},
+			expectedSystem: "First instruction\n\nSecond instruction",
+		},
+		{
+			// The interview greeting: only a system prompt. Gemini rejects empty contents.
+			name:           "system only gets a starting user turn",
+			input:          []Message{{Role: "system", Content: "You are an interviewer"}},
+			expectedRoles:  []string{"user"},
+			expectedSystem: "You are an interviewer",
 			checkContent: func(t *testing.T, contents []geminiContent) {
-				text := contents[0].Parts[0].Text
-				if !strings.Contains(text, "First instruction") {
-					t.Error("Expected first system message")
-				}
-				if !strings.Contains(text, "Second instruction") {
-					t.Error("Expected second system message")
-				}
-				if !strings.Contains(text, "Question") {
-					t.Error("Expected user question")
+				if contents[0].Parts[0].Text != geminiStartPrompt {
+					t.Errorf("Expected start prompt, got '%s'", contents[0].Parts[0].Text)
 				}
 			},
 		},
 		{
+			// Stored chats start with the AI greeting; Gemini expects a user turn first
+			name: "history starting with the model gets a user turn first",
+			input: []Message{
+				{Role: "system", Content: "sys"},
+				{Role: "assistant", Content: "Welcome! Tell me about yourself."},
+				{Role: "user", Content: "I am a developer."},
+			},
+			expectedRoles:  []string{"user", "model", "user"},
+			expectedSystem: "sys",
+		},
+		{
 			name:          "empty messages",
 			input:         []Message{},
-			expectedRoles: []string{},
+			expectedRoles: []string{"user"},
 		},
 	}
 
@@ -198,17 +199,23 @@ func TestGeminiProvider_convertMessages(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			converted := provider.convertMessages(tc.input)
+			system, converted := provider.convertMessages(tc.input)
 
 			if len(converted) != len(tc.expectedRoles) {
-				t.Errorf("Expected %d contents, got %d", len(tc.expectedRoles), len(converted))
-				return
+				t.Fatalf("Expected %d contents, got %d", len(tc.expectedRoles), len(converted))
 			}
-
 			for i, content := range converted {
 				if content.Role != tc.expectedRoles[i] {
 					t.Errorf("Content %d: expected role '%s', got '%s'", i, tc.expectedRoles[i], content.Role)
 				}
+			}
+
+			if tc.expectedSystem == "" {
+				if system != nil {
+					t.Errorf("Expected no systemInstruction, got %+v", system)
+				}
+			} else if system == nil || system.Parts[0].Text != tc.expectedSystem {
+				t.Errorf("Expected systemInstruction %q, got %+v", tc.expectedSystem, system)
 			}
 
 			if tc.checkContent != nil {
@@ -318,12 +325,15 @@ func TestGeminiProvider_GenerateResponse(t *testing.T) {
 					t.Errorf("Expected POST, got %s", r.Method)
 				}
 				// Verify API key in URL
-				if !strings.Contains(r.URL.RawQuery, "key=") {
-					t.Error("Expected API key in URL query")
+				if r.Header.Get("x-goog-api-key") == "" {
+					t.Error("Expected API key in x-goog-api-key header")
+				}
+				if strings.Contains(r.URL.RawQuery, "key=") {
+					t.Error("API key must not be in the URL query")
 				}
 
 				w.WriteHeader(tc.serverStatus)
-				w.Write([]byte(tc.serverResponse))
+				_, _ = w.Write([]byte(tc.serverResponse))
 			}))
 			defer server.Close()
 
@@ -367,10 +377,10 @@ func TestGeminiProvider_GenerateResponse_RequestFormat(t *testing.T) {
 	var receivedRequest map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewDecoder(r.Body).Decode(&receivedRequest)
+		_ = json.NewDecoder(r.Body).Decode(&receivedRequest)
 
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{
 				"content": {"parts": [{"text": "ok"}], "role": "model"},
 				"finishReason": "STOP"
@@ -403,8 +413,9 @@ func TestGeminiProvider_GenerateResponse_RequestFormat(t *testing.T) {
 
 	// Verify request structure
 	genConfig := receivedRequest["generationConfig"].(map[string]interface{})
-	if genConfig["maxOutputTokens"] != float64(500) {
-		t.Errorf("Expected maxOutputTokens 500, got '%v'", genConfig["maxOutputTokens"])
+	// A 500-token request is raised to the Gemini minimum, which leaves room for thinking tokens
+	if genConfig["maxOutputTokens"] != float64(minGeminiOutputTokens) {
+		t.Errorf("Expected maxOutputTokens %d, got '%v'", minGeminiOutputTokens, genConfig["maxOutputTokens"])
 	}
 	if genConfig["temperature"] != 0.5 {
 		t.Errorf("Expected temperature 0.5, got '%v'", genConfig["temperature"])
@@ -459,7 +470,7 @@ func TestGeminiProvider_GetSupportedModels(t *testing.T) {
 func TestGeminiProvider_GenerateInterviewQuestions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{
 				"content": {
 					"parts": [{"text": "Question: What is your experience?\nCategory: behavioral\nDifficulty: easy\nExpected Time: 3"}],
@@ -505,7 +516,7 @@ func TestGeminiProvider_GenerateInterviewQuestions(t *testing.T) {
 func TestGeminiProvider_EvaluateAnswers(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{
 				"content": {
 					"parts": [{"text": "Overall Score: 0.75\n\nFeedback: Solid performance.\n\nStrengths:\n- Good knowledge"}],
@@ -570,12 +581,12 @@ func TestGeminiProvider_ValidateCredentials(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.serverStatus)
 				if tc.serverStatus == http.StatusOK {
-					w.Write([]byte(`{
+					_, _ = w.Write([]byte(`{
 						"candidates": [{"content": {"parts": [{"text": "ok"}]}}],
 						"usageMetadata": {"totalTokenCount": 1}
 					}`))
 				} else {
-					w.Write([]byte(`{"error": {"message": "Invalid key"}}`))
+					_, _ = w.Write([]byte(`{"error": {"message": "Invalid key"}}`))
 				}
 			}))
 			defer server.Close()
@@ -602,7 +613,7 @@ func TestGeminiProvider_ValidateCredentials(t *testing.T) {
 func TestGeminiProvider_IsHealthy(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{"content": {"parts": [{"text": "ok"}]}}],
 			"usageMetadata": {"totalTokenCount": 1}
 		}`))
@@ -663,7 +674,7 @@ func TestGeminiProvider_ModelFallback(t *testing.T) {
 		receivedEndpoint = r.URL.Path
 
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
 			"usageMetadata": {"totalTokenCount": 1}
 		}`))
@@ -677,7 +688,7 @@ func TestGeminiProvider_ModelFallback(t *testing.T) {
 	}
 	provider := NewGeminiProvider("test-key", config)
 
-	// Request without model should use "gemini-1.5-flash" as the Gemini default
+	// A request without a model uses the configured DefaultModel (the user's choice)
 	req := &ChatRequest{
 		Messages: []Message{{Role: "user", Content: "test"}},
 	}
@@ -686,10 +697,17 @@ func TestGeminiProvider_ModelFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
+	if !strings.Contains(receivedEndpoint, "/models/custom-model:") {
+		t.Errorf("Expected endpoint to use custom-model, got '%s'", receivedEndpoint)
+	}
 
-	// Gemini provider uses "gemini-1.5-flash" as its default
-	if !strings.Contains(receivedEndpoint, "gemini-1.5-flash") {
-		t.Errorf("Expected endpoint to contain 'gemini-1.5-flash', got '%s'", receivedEndpoint)
+	// Without a configured model, the Gemini built-in default is used
+	provider = NewGeminiProvider("test-key", &AIConfig{GeminiBaseURL: server.URL, RequestTimeout: 10 * time.Second})
+	if _, err := provider.GenerateResponse(context.Background(), req); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if !strings.Contains(receivedEndpoint, "/models/"+defaultGeminiModel+":") {
+		t.Errorf("Expected endpoint to use %s, got '%s'", defaultGeminiModel, receivedEndpoint)
 	}
 }
 
@@ -734,7 +752,7 @@ func TestGeminiProvider_ResponseWithoutUsageMetadata(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		// Response without usageMetadata
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{
 				"content": {"parts": [{"text": "response"}], "role": "model"},
 				"finishReason": "STOP"
@@ -764,15 +782,16 @@ func TestGeminiProvider_ResponseWithoutUsageMetadata(t *testing.T) {
 	}
 }
 
-// TestGeminiProvider_APIKeyInURL verifies API key is passed in URL
-func TestGeminiProvider_APIKeyInURL(t *testing.T) {
-	var receivedQuery string
+// TestGeminiProvider_APIKeyInHeader verifies the API key is sent in a header, not the URL
+func TestGeminiProvider_APIKeyInHeader(t *testing.T) {
+	var receivedQuery, receivedKey string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedQuery = r.URL.RawQuery
+		receivedKey = r.Header.Get("x-goog-api-key")
 
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"candidates": [{"content": {"parts": [{"text": "ok"}]}}],
 			"usageMetadata": {"totalTokenCount": 1}
 		}`))
@@ -794,7 +813,10 @@ func TestGeminiProvider_APIKeyInURL(t *testing.T) {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 
-	if !strings.Contains(receivedQuery, "key=my-secret-api-key") {
-		t.Errorf("Expected API key in query string, got '%s'", receivedQuery)
+	if receivedKey != "my-secret-api-key" {
+		t.Errorf("Expected API key in x-goog-api-key header, got '%s'", receivedKey)
+	}
+	if strings.Contains(receivedQuery, "my-secret-api-key") {
+		t.Errorf("API key must not be in the query string, got '%s'", receivedQuery)
 	}
 }

@@ -1,10 +1,14 @@
-// API Key storage helpers for BYOK (Bring Your Own Key) pattern
-// Keys are stored in browser LocalStorage only - never sent to our servers
+// API Key storage helpers for BYOK (Bring Your Own Key) pattern.
+// Keys are stored in browser LocalStorage. With each AI request, the selected
+// provider's key is sent to this app's backend, which forwards it to the provider
+// and does not store it.
 
 const OPENAI_KEY_STORAGE = 'ai_interview_openai_key';
 const GEMINI_KEY_STORAGE = 'ai_interview_gemini_key';
 const OPENAI_BASE_URL_STORAGE = 'ai_interview_openai_base_url';
 const SELECTED_PROVIDER_STORAGE = 'ai_interview_selected_provider';
+// One model per provider: an OpenAI model name means nothing to Gemini
+const modelStorageKey = (provider: 'openai' | 'gemini') => `ai_interview_model_${provider}`;
 
 export type AIProvider = 'openai' | 'gemini' | 'mock';
 
@@ -32,6 +36,20 @@ export const setOpenAIBaseURL = (url: string): void => {
 
 export const clearOpenAIBaseURL = (): void => {
   localStorage.removeItem(OPENAI_BASE_URL_STORAGE);
+};
+
+// Model override (optional). Empty means the backend default for the provider.
+export const getModel = (provider: 'openai' | 'gemini'): string | null => {
+  return localStorage.getItem(modelStorageKey(provider));
+};
+
+export const setModel = (provider: 'openai' | 'gemini', model: string): void => {
+  const trimmed = model.trim();
+  if (trimmed) {
+    localStorage.setItem(modelStorageKey(provider), trimmed);
+  } else {
+    localStorage.removeItem(modelStorageKey(provider));
+  }
 };
 
 // Gemini key management
@@ -70,7 +88,36 @@ export const clearAllKeys = (): void => {
   clearOpenAIKey();
   clearGeminiKey();
   clearOpenAIBaseURL();
+  localStorage.removeItem(modelStorageKey('openai'));
+  localStorage.removeItem(modelStorageKey('gemini'));
   localStorage.removeItem(SELECTED_PROVIDER_STORAGE);
+};
+
+// Headers for AI requests: only the selected provider's key (and its settings).
+// Sending every stored key made the backend use the OpenAI key even after the user
+// switched to Gemini or to mock mode.
+export const getAIRequestHeaders = (): Record<string, string> => {
+  const headers: Record<string, string> = {};
+  const provider = getSelectedProvider();
+  if (provider === 'mock') {
+    return headers; // mock mode: no key, no model
+  }
+  const model = getModel(provider);
+
+  if (provider === 'openai') {
+    const key = getOpenAIKey();
+    if (!key) return headers;
+    headers['X-OpenAI-Key'] = key;
+    const baseURL = getOpenAIBaseURL();
+    if (baseURL) headers['X-OpenAI-Base-URL'] = baseURL;
+  } else if (provider === 'gemini') {
+    const key = getGeminiKey();
+    if (!key) return headers;
+    headers['X-Gemini-Key'] = key;
+  }
+
+  if (model) headers['X-AI-Model'] = model;
+  return headers;
 };
 
 // Get active key based on selected provider

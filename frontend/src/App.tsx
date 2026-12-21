@@ -105,7 +105,7 @@ function App() {
             <Route path="/history" element={<History />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/changelog" element={<Changelog />} />
-            <Route path="/i18n-test" element={<I18nTestPage />} />
+            {import.meta.env.DEV && <Route path="/i18n-test" element={<I18nTestPage />} />}
             <Route path="/interview/:id" element={<InterviewDetail />} />
             <Route path="/take-interview/:id" element={<TakeInterview />} />
             <Route path="/evaluation/:id" element={<EvaluationResult />} />

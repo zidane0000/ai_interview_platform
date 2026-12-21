@@ -8,7 +8,7 @@ A full-stack AI-powered interview platform with Bring Your Own Key (BYOK) suppor
 - Use your own AI provider API keys (OpenAI, Gemini, Groq, Perplexity, etc.)
 - Support for custom OpenAI-compatible endpoints
 - Zero platform AI costs - users pay providers directly
-- Secure: Keys stored in browser LocalStorage only, never on servers
+- Keys stored in browser LocalStorage; the backend forwards them per request and never stores them
 
 **Interview Platform**
 - Real-time AI conversational interviews
@@ -20,13 +20,13 @@ A full-stack AI-powered interview platform with Bring Your Own Key (BYOK) suppor
 - Monorepo: Single repo, single deployment
 - Mock AI mode: Develop and demo without API keys
 - Production-ready: PaaS compatible (single binary deployment)
-- Comprehensive test coverage
+- Automated tests: Go unit and API tests, plus end-to-end tests against a running server
 
 ## Quick Start
 
 ### Prerequisites
 
-- Go 1.23+
+- Go 1.26+
 - Node.js 20+
 - (Optional) PostgreSQL
 
@@ -34,11 +34,16 @@ A full-stack AI-powered interview platform with Bring Your Own Key (BYOK) suppor
 
 **1. Clone and setup:**
 ```bash
-git clone https://github.com/YOUR_USERNAME/ai-interview-platform.git
-cd ai-interview-platform
+git clone https://github.com/zidane0000/ai_interview_platform.git
+cd ai_interview_platform
 ```
 
-**2. Start backend:**
+**2. Build the frontend once** (the Go binary embeds `frontend/dist`, so the backend does not compile without it):
+```bash
+cd frontend && npm ci && npm run build && cd ..
+```
+
+**3. Start backend:**
 ```bash
 go run main.go
 # Runs on http://localhost:8080
@@ -46,7 +51,7 @@ go run main.go
 # Defaults to mock AI (no API keys required)
 ```
 
-**3. Start frontend (in another terminal):**
+**4. Start the frontend dev server (in another terminal):**
 ```bash
 cd frontend
 npm install
@@ -54,7 +59,7 @@ npm run dev
 # Runs on http://localhost:5173
 ```
 
-**4. Visit http://localhost:5173**
+**5. Visit http://localhost:5173**
 - First-time prompt will ask for API key or skip to demo mode
 - Enter your OpenAI/Gemini key to use real AI
 - Or click "Try Demo Mode" for mock AI responses
@@ -78,34 +83,42 @@ cd .. && go build -o app
 
 ### Supported Providers
 
-- **OpenAI** - Default (api.openai.com/v1)
-- **Google Gemini** - Google's AI
+- **OpenAI** - Default endpoint (api.openai.com/v1), default model `gpt-4.1-mini`
+- **Google Gemini** - Default model `gemini-flash-latest` (Google's alias for the current Flash model)
 - **Groq** - Fast inference (api.groq.com/openai/v1)
 - **Perplexity** - Search-enhanced AI (api.perplexity.ai)
-- **Any OpenAI-compatible API** - Together.ai, local Ollama, etc.
+- **Any OpenAI-compatible API over https** - Together.ai, OpenRouter, etc.
+- **Local models (Ollama, LM Studio)** - only when you run the server on your own machine; see [Using Custom Endpoints](#using-custom-endpoints)
+
+Model names change often. You can set the model for each provider in Settings.
 
 ### How BYOK Works
 
 1. **User enters API key** in Settings or first-time prompt
-2. **Key stored in browser** (LocalStorage) - never sent to our servers
-3. **Every AI request** includes key in HTTPS header
-4. **Backend creates ephemeral client** - used once, discarded immediately
+2. **Key stored in browser** (LocalStorage)
+3. **Every AI request** sends the selected provider's key to this app's backend in an HTTPS header
+4. **Backend creates ephemeral client** - forwards the key to the provider, then discards it
 5. **User pays provider directly** - no markup, full cost control
 
-**Privacy guarantee:** Backend never logs, stores, or persists user API keys.
+**Privacy:** The backend does not store or log API keys. Error messages sent to the browser never include provider responses, and auth-error responses (which can echo part of a key) are not logged.
 
 ### Using Custom Endpoints
 
 In Settings, configure:
 - **API Key:** Your provider's key (format varies by provider)
 - **Custom Base URL (optional):** e.g., `https://api.groq.com/openai/v1`
+- **Model (optional):** e.g., `llama-3.1-8b-instant` on Groq. Most custom endpoints need this, because the default OpenAI model does not exist there.
 
 Leave base URL empty for standard OpenAI.
+
+**Network rules for custom base URLs:** The URL must use https and point to a public address. The server refuses private, loopback and link-local addresses, including hostnames that resolve to them. Without this rule, anyone could use the server to reach internal services (SSRF).
+
+To use a local model such as Ollama (`http://localhost:11434/v1`), run the server on your own machine with `AI_ALLOW_PRIVATE_BASE_URL=true`. Do not enable it on a shared or public server.
 
 ## Tech Stack
 
 **Backend:**
-- Go 1.23+
+- Go 1.26+
 - Chi Router (lightweight HTTP routing)
 - GORM (PostgreSQL ORM)
 - Hybrid storage: Memory (dev) or PostgreSQL (prod)
@@ -119,7 +132,7 @@ Leave base URL empty for standard OpenAI.
 - Vite (build tool)
 
 **AI Integration:**
-- OpenAI API (GPT-4, GPT-3.5)
+- OpenAI API (default model `gpt-4.1-mini`, configurable)
 - Google Gemini API
 - OpenAI-compatible endpoints
 - Mock provider (development/demo)
@@ -156,8 +169,9 @@ ai-interview-platform/
 | `PORT` | `8080` | HTTP server port |
 | `DATABASE_URL` | *(none)* | PostgreSQL connection (uses memory if not set) |
 | `SHUTDOWN_TIMEOUT` | `30s` | Graceful shutdown timeout |
+| `AI_ALLOW_PRIVATE_BASE_URL` | `false` | Let users' custom base URLs reach private and loopback addresses (e.g. local Ollama). Only for a server on your own machine. Must be `true` or `false`. |
 
-**Note:** With BYOK, you don't need to configure AI provider keys on the server. Users provide their own keys via the UI.
+**Note:** With BYOK, you don't configure AI provider keys on the server. Users provide their own keys via the UI.
 
 **Frontend environment variables:**
 - Automatically configured for monorepo deployment
@@ -202,7 +216,7 @@ cd frontend && npm ci && npm run build && cd .. && go build -o app
 ```
 
 **Requirements:**
-- Go 1.23+ runtime
+- Go 1.26+ runtime
 - Node.js 20+ for build step
 - HTTPS enabled (for secure API key transmission)
 
@@ -215,13 +229,10 @@ Most PaaS platforms provide managed PostgreSQL. Set `DATABASE_URL` environment v
 
 **Backend tests:**
 ```bash
-# All tests
-go test ./...
+# Unit and API tests (no server needed)
+go test -race ./api/... ./data/... ./ai/... ./config/... ./utils/...
 
-# Unit tests only
-go test ./api ./data ./ai ./config ./utils
-
-# E2E tests (requires running server)
+# E2E tests: start the server first (go run main.go), then run
 go test ./e2e/...
 ```
 
@@ -253,18 +264,11 @@ All AI responses will be mock/canned responses. Perfect for development and test
 
 ### Running with Your Own Keys
 
-**Option 1: Via UI (Recommended)**
-- Visit Settings page
-- Enter your OpenAI/Gemini API key
-- Keys stored in your browser only
+- Visit the Settings page
+- Choose a provider and enter your OpenAI or Gemini API key (and optionally a model)
+- Keys are stored in your browser only
 
-**Option 2: Via Environment (For Testing)**
-```bash
-export OPENAI_API_KEY=sk-your-key-here
-go run main.go
-```
-
-Note: UI-provided keys (BYOK) take precedence over environment variables.
+The server has no AI keys of its own. Without a key in Settings, it uses the mock AI.
 
 ### Database Options
 

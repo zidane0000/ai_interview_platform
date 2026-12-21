@@ -151,6 +151,10 @@ type AIConfig struct {
 	OpenAIBaseURL string `json:"openai_base_url,omitempty"` // e.g., "https://api.together.ai/v1"
 	GeminiBaseURL string `json:"gemini_base_url,omitempty"` // Custom Gemini endpoint
 
+	// BlockPrivateNetworks makes the provider connect only to public IP addresses.
+	// Set it when the base URL comes from an untrusted client, to prevent SSRF.
+	BlockPrivateNetworks bool `json:"-"`
+
 	// Provider settings
 	DefaultProvider string `json:"default_provider"`
 	DefaultModel    string `json:"default_model"`

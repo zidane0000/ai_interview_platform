@@ -53,11 +53,13 @@ const TakeInterview: React.FC = () => {
     if (id && !initializingRef.current) {
       initializingRef.current = true;
       // Extract language from URL parameters
-      const langParam = searchParams.get('lang') as 'en' | 'zh-TW' | null;
-      if (langParam && (langParam === 'en' || langParam === 'zh-TW')) {
-        setInterviewLanguage(langParam);
+      const langParam = searchParams.get('lang');
+      const language = langParam === 'en' || langParam === 'zh-TW' ? langParam : undefined;
+      if (language) {
+        setInterviewLanguage(language);
       }
-      initializeInterview(id, langParam || 'en');
+      // Without ?lang the backend uses the interview's own language
+      initializeInterview(id, language);
     }
   }, [id, searchParams]);
 
@@ -68,7 +70,7 @@ const TakeInterview: React.FC = () => {
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
-  const initializeInterview = async (interviewId: string, language: 'en' | 'zh-TW' = 'en') => {
+  const initializeInterview = async (interviewId: string, language?: 'en' | 'zh-TW') => {
     try {
       setLoading(true);
       setError(null);
@@ -76,9 +78,14 @@ const TakeInterview: React.FC = () => {
       // Load interview details
       const interviewData = await interviewApi.getInterview(interviewId);
       setInterview(interviewData);
-        // Start chat session with language parameter
-      const session = await interviewApi.startChatSession(interviewId, { session_language: language });
-      setChatSession(session);    } catch (err) {
+
+      // Start the chat session; send a language only when the URL asked for one
+      const session = await interviewApi.startChatSession(interviewId, language ? { session_language: language } : {});
+      setChatSession(session);
+      const sessionLanguage = session.session_language || interviewData.interview_language;
+      if (sessionLanguage === 'en' || sessionLanguage === 'zh-TW') {
+        setInterviewLanguage(sessionLanguage);
+      }    } catch (err) {
       const appError = createAppError(err, {
         component: 'TakeInterview',
         action: 'initializeInterview',
@@ -98,14 +105,15 @@ const TakeInterview: React.FC = () => {
     if (!currentMessage.trim() || !chatSession || sending) return;
 
     const messageToSend = currentMessage.trim();
-    
+    const tempMessageId = `temp_msg_${Date.now()}`;
+
     try {
       setSending(true);
       setError(null);
 
       // 立即顯示用戶訊息
       const userMessage = {
-        id: `temp_msg_${Date.now()}`,
+        id: tempMessageId,
         type: 'user' as const,
         content: messageToSend,
         timestamp: new Date().toISOString()
@@ -149,7 +157,11 @@ const TakeInterview: React.FC = () => {
         action: 'handleSendMessage',
         data: err
       });
-      // 如果發生錯誤，恢復輸入內容
+      // 如果發生錯誤，移除暫時顯示的訊息並恢復輸入內容，避免重送時出現重複訊息
+      setChatSession(prev => prev ? {
+        ...prev,
+        messages: prev.messages.filter(m => m.id !== tempMessageId)
+      } : null);
       setCurrentMessage(messageToSend);
     } finally {
       setSending(false);
@@ -257,7 +269,10 @@ const TakeInterview: React.FC = () => {
               error={error}
               title="Interview Session Error"
               action="loadData"
-              onRetry={() => id && initializeInterview(id, interviewLanguage)}
+              onRetry={() => {
+                const langParam = searchParams.get('lang');
+                if (id) initializeInterview(id, langParam === 'en' || langParam === 'zh-TW' ? langParam : undefined);
+              }}
               showRetry={true}
             />
           ) : (

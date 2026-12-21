@@ -2,7 +2,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -18,9 +21,11 @@ type Config struct {
 	// Database configuration
 	DatabaseURL string
 
-	// AI service configuration
-	GeminiAPIKey string
-	OpenAIAPIKey string
+	// AllowPrivateBaseURL lets a user-supplied custom AI base URL (X-OpenAI-Base-URL)
+	// reach private, loopback and link-local addresses, and use plain http.
+	// Enable it only for a server that runs on your own machine, for example to use a
+	// local Ollama. On a shared server it allows SSRF into the internal network.
+	AllowPrivateBaseURL bool
 
 	// TODO: Add more AI providers
 	// TODO: Add file upload configuration
@@ -38,9 +43,16 @@ func LoadConfig() (*Config, error) {
 	cfg := &Config{
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		Port:            utils.GetEnvString("PORT", "8080"),
-		GeminiAPIKey:    os.Getenv("GEMINI_API_KEY"),
-		OpenAIAPIKey:    os.Getenv("OPENAI_API_KEY"),
 		ShutdownTimeout: utils.GetEnvDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
+	}
+
+	// Parsed strictly: a typo such as "yes" must not silently change a security setting
+	if raw := strings.TrimSpace(os.Getenv("AI_ALLOW_PRIVATE_BASE_URL")); raw != "" {
+		allow, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("AI_ALLOW_PRIVATE_BASE_URL must be true or false, got %q", raw)
+		}
+		cfg.AllowPrivateBaseURL = allow
 	}
 
 	// TODO: Load file upload configuration(cfg.UploadPath, cfg.MaxFileSize)

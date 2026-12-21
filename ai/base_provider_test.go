@@ -156,7 +156,7 @@ func TestMakeRequest(t *testing.T) {
 				}
 
 				w.WriteHeader(tc.serverStatus)
-				w.Write([]byte(tc.serverResponse))
+				_, _ = w.Write([]byte(tc.serverResponse))
 			}))
 			defer server.Close()
 
@@ -220,7 +220,7 @@ func TestMakeRequest_AuthHeader(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuthHeader = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer server.Close()
 
@@ -466,6 +466,7 @@ func TestParseEvaluationResponse(t *testing.T) {
 	testCases := []struct {
 		name            string
 		input           string
+		expectError     bool
 		checkEvaluation func(t *testing.T, e *EvaluationResponse)
 	}{
 		{
@@ -489,6 +490,15 @@ Recommendations:
 - Practice system design questions
 - Review data structures`,
 			checkEvaluation: func(t *testing.T, e *EvaluationResponse) {
+				if e.OverallScore != 0.85 {
+					t.Errorf("Expected overall score 0.85, got %f", e.OverallScore)
+				}
+				if e.CategoryScores["technical"] != 0.9 || e.CategoryScores["communication"] != 0.8 {
+					t.Errorf("Expected parsed category scores, got %v", e.CategoryScores)
+				}
+				if _, ok := e.CategoryScores["problem_solving"]; ok {
+					t.Error("Expected no made-up score for a category the model did not rate")
+				}
 				if e.Feedback == "" {
 					t.Error("Expected feedback to be parsed")
 				}
@@ -522,29 +532,59 @@ Recommendations:
 			},
 		},
 		{
-			name:  "feedback only",
-			input: `Feedback: Basic feedback text here.`,
+			name: "feedback with score",
+			input: `Overall Score: 0.4
+Feedback: Basic feedback text here.`,
 			checkEvaluation: func(t *testing.T, e *EvaluationResponse) {
 				if !strings.Contains(e.Feedback, "Basic feedback") {
 					t.Error("Expected feedback to contain 'Basic feedback'")
 				}
+				if e.OverallScore != 0.4 {
+					t.Errorf("Expected 0.4, got %f", e.OverallScore)
+				}
 			},
 		},
 		{
-			name:  "empty content returns defaults",
-			input: "",
+			name:        "no score is an error, not a default",
+			input:       `Feedback: Basic feedback text here.`,
+			expectError: true,
+		},
+		{
+			name:        "empty content is an error",
+			input:       "",
+			expectError: true,
+		},
+		{
+			name: "markdown formatting from the model",
+			input: `**Overall Score:** 0.62
+
+## Category Scores:
+* **Technical Skills:** 0.5
+* **Communication:** 70%
+
+**Feedback:** Solid but brief.
+
+**Strengths:**
+- Clear structure`,
 			checkEvaluation: func(t *testing.T, e *EvaluationResponse) {
-				if e.OverallScore != 0.7 {
-					t.Errorf("Expected default overall score 0.7, got %f", e.OverallScore)
+				if e.OverallScore != 0.62 {
+					t.Errorf("Expected 0.62, got %f", e.OverallScore)
 				}
-				if e.CategoryScores["technical"] != 0.7 {
-					t.Error("Expected default technical score 0.7")
+				if e.CategoryScores["technical"] != 0.5 || e.CategoryScores["communication"] != 0.7 {
+					t.Errorf("Expected parsed category scores, got %v", e.CategoryScores)
+				}
+				if e.Feedback != "Solid but brief." {
+					t.Errorf("Expected feedback 'Solid but brief.', got %q", e.Feedback)
+				}
+				if len(e.Strengths) != 1 || e.Strengths[0] != "Clear structure" {
+					t.Errorf("Expected one strength, got %v", e.Strengths)
 				}
 			},
 		},
 		{
 			name: "multiline feedback",
-			input: `Feedback: First line of feedback.
+			input: `Overall Score: 0.7
+Feedback: First line of feedback.
 Second line continues the feedback.
 Third line as well.
 
@@ -564,10 +604,15 @@ Strengths:
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			evaluation := ParseEvaluationResponse(tc.input)
-
-			if evaluation == nil {
-				t.Fatal("Expected evaluation to not be nil")
+			evaluation, err := ParseEvaluationResponse(tc.input)
+			if tc.expectError {
+				if err == nil {
+					t.Fatal("Expected an error for a response without an overall score")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
 			}
 
 			// Verify category scores map is initialized
@@ -584,7 +629,8 @@ Strengths:
 
 // TestParseEvaluationResponse_SectionSeparation tests correct categorization of items
 func TestParseEvaluationResponse_SectionSeparation(t *testing.T) {
-	input := `Feedback: Good interview performance.
+	input := `Overall Score: 0.75
+Feedback: Good interview performance.
 
 Strengths:
 - Strong technical knowledge
@@ -598,7 +644,10 @@ Recommendations:
 - Practice more algorithms
 - Review best practices`
 
-	evaluation := ParseEvaluationResponse(input)
+	evaluation, err := ParseEvaluationResponse(input)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
 
 	// Verify strengths
 	if len(evaluation.Strengths) != 2 {
@@ -703,9 +752,9 @@ func TestMakeRequest_JSONPayload(t *testing.T) {
 	var receivedPayload map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewDecoder(r.Body).Decode(&receivedPayload)
+		_ = json.NewDecoder(r.Body).Decode(&receivedPayload)
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"result": "success"}`))
+		_, _ = w.Write([]byte(`{"result": "success"}`))
 	}))
 	defer server.Close()
 
@@ -734,22 +783,35 @@ func TestMakeRequest_JSONPayload(t *testing.T) {
 	}
 }
 
-// TestParseEvaluationResponse_DefaultScores verifies all default category scores
-func TestParseEvaluationResponse_DefaultScores(t *testing.T) {
-	evaluation := ParseEvaluationResponse("")
-
-	expectedScores := map[string]float64{
-		"technical":       0.7,
-		"communication":   0.8,
-		"problem_solving": 0.6,
-		"experience":      0.7,
+// TestParseScore covers the score formats models produce
+func TestParseScore(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float64
+		ok   bool
+	}{
+		{"0.85", 0.85, true},
+		{"0.85/1.0", 0.85, true},
+		{"85/100", 0.85, true},
+		{"8.5/10", 0.85, true},
+		{"85%", 0.85, true},
+		{"7.5 out of 10", 0.75, true},
+		{"7.5 Out Of 10 (good)", 0.75, true},
+		{"85", 0, false}, // bare number above 1: ambiguous scale, rejected
+		{"8", 0, false},
+		{"1", 1, true},
+		{"0", 0, true},
+		{"**0.6**", 0.6, true},
+		{"0.9 (strong)", 0.9, true},
+		{"", 0, false},
+		{"N/A", 0, false},
+		{"150", 0, false},
+		{"5/0", 0, false},
 	}
-
-	for category, expectedScore := range expectedScores {
-		if score, ok := evaluation.CategoryScores[category]; !ok {
-			t.Errorf("Expected category '%s' to exist in scores", category)
-		} else if score != expectedScore {
-			t.Errorf("Expected %s score %.1f, got %.1f", category, expectedScore, score)
+	for _, c := range cases {
+		got, ok := parseScore(c.in)
+		if ok != c.ok || (ok && (got < c.want-1e-9 || got > c.want+1e-9)) {
+			t.Errorf("parseScore(%q) = %v, %v; want %v, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
 }
@@ -880,4 +942,3 @@ func BenchmarkFormatAnswersForEvaluation(b *testing.B) {
 		FormatAnswersForEvaluation(questions, answers)
 	}
 }
-
